@@ -1,1450 +1,1456 @@
 """
-♟️ Chess Trainer Bot v5.5 — RENDER READY (Fixed)
-Виправлено: Health Server запускається ПЕРШИМ, MongoDB не блокує старт
+♟️ Chess Trainer Bot v5.6 — RENDER, самовідновлення
+Що нового відносно v5.5:
+  • стани користувачів зберігаються в MongoDB (перезапуск більше не "вбиває" меню)
+  • автоперепідключення до MongoDB (watchdog кожні 60 с)
+  • самопінг Render (RENDER_EXTERNAL_URL), щоб сервіс не засинав
+  • робочі кнопки "🗑 Видалити ..." для всіх розділів
+  • робоча відмітка відвідуваності (по групах)
+  • робоче "🔗 Прив'язати батька до учня"
+  • довгі списки діляться на кілька повідомлень (ліміт Telegram 4096)
+Змінні середовища: BOT_TOKEN, TRAINER_ID, MONGODB_URI (PORT і RENDER_EXTERNAL_URL Render задає сам)
 """
 
 import logging
 import os
 import threading
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import urllib.request
 from copy import deepcopy
 from datetime import datetime
-from pymongo import MongoClient
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
 import telebot
+from pymongo import MongoClient
 from telebot import types
 
 # ─────────────────────────────────────────────
 # НАЛАШТУВАННЯ
 # ─────────────────────────────────────────────
-BOT_TOKEN  = os.environ.get("BOT_TOKEN")
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
 TRAINER_ID = int(os.environ.get("TRAINER_ID", "0"))
+SELF_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("SELF_URL")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("chess_bot")
 
 # ─────────────────────────────────────────────
-# MONGODB (з покращеним підключенням)
+# MONGODB + АВТОПЕРЕПІДКЛЮЧЕННЯ
 # ─────────────────────────────────────────────
 mongo_client = None
 mdb = None
-db_connected = False  # Прапорець, чи є конект до БД
+db_connected = False
+_last_connect_try = 0.0
+_db_lock = threading.Lock()
 
-def init_mongo():
-    global mongo_client, mdb, db_connected
-    uri = os.environ.get("MONGODB_URI")
-    logger.info(f"🔗 MONGODB_URI: {'✅ знайдено' if uri else '❌ ПОРОЖНЬО!'}")
-    if not uri:
-        logger.error("❌ MONGODB_URI не знайдено! Бот працюватиме без БД.")
-        db_connected = False
-        return
-    
-    try:
-        mongo_client = MongoClient(
-            uri,
-            serverSelectionTimeoutMS=10000,  # Збільшено до 10 секунд
-            connectTimeoutMS=10000,
-            tls=True,
-            tlsAllowInvalidCertificates=True
-        )
-        mdb = mongo_client["chess_trainer"]
-        mongo_client.admin.command("ping")
-        db_connected = True
-        logger.info("✅ MongoDB Atlas підключено!")
-    except Exception as e:
-        logger.error(f"❌ Помилка підключення до MongoDB: {e}")
-        db_connected = False
 
-def col(name):
-    """Безпечне отримання колекції"""
-    if not db_connected or mdb is None:
-        return None
-    return mdb[name]
-
-# Безпечні обгортки для всіх функцій БД
-def safe_db_call(func, default_return):
-    """Виконує функцію БД тільки якщо є конект"""
-    def wrapper(*args, **kwargs):
-        if not db_connected:
-            logger.warning(f"⚠️ Спроба виклику {func.__name__} без підключення до БД")
-            return default_return
+def init_mongo() -> bool:
+    """Одна спроба підключення. Повертає True, якщо вдалося."""
+    global mongo_client, mdb, db_connected, _last_connect_try
+    with _db_lock:
+        _last_connect_try = time.time()
+        uri = os.environ.get("MONGODB_URI")
+        if not uri:
+            logger.error("❌ MONGODB_URI не задано у змінних середовища Render")
+            db_connected = False
+            return False
         try:
-            return func(*args, **kwargs)
+            if mongo_client is not None:
+                try:
+                    mongo_client.close()
+                except Exception:
+                    pass
+            mongo_client = MongoClient(
+                uri,
+                serverSelectionTimeoutMS=8000,
+                connectTimeoutMS=8000,
+                tls=True,
+                tlsAllowInvalidCertificates=True,
+            )
+            mdb = mongo_client["chess_trainer"]
+            mongo_client.admin.command("ping")
+            db_connected = True
+            logger.info("✅ MongoDB підключено")
+            return True
         except Exception as e:
-            logger.error(f"❌ Помилка БД у {func.__name__}: {e}")
-            return default_return
-    return wrapper
+            logger.error(f"❌ MongoDB: {e}")
+            db_connected = False
+            return False
 
-# ─────────────────────────────────────────────
-# DB HELPERS (з обгортками безпеки)
-# ─────────────────────────────────────────────
-def db_get_students() -> list:
-    if not db_connected: return []
+
+def ensure_db() -> bool:
+    """Є конект — True. Нема — пробує перепідключитись (не частіше ніж раз на 15 с)."""
+    if db_connected:
+        return True
+    if time.time() - _last_connect_try < 15:
+        return False
+    return init_mongo()
+
+
+def _mark_db_failed(e: Exception, where: str):
+    global db_connected
+    logger.error(f"❌ Помилка БД ({where}): {e}")
+    db_connected = False
+
+
+def db_list(name: str) -> list:
+    if not ensure_db():
+        return []
     try:
-        return list(col("students").find({}, {"_id": 0}))
-    except:
+        return list(mdb[name].find({}, {"_id": 0}))
+    except Exception as e:
+        _mark_db_failed(e, f"list {name}")
         return []
 
-def db_add_student(student: dict):
-    if not db_connected: return
-    try:
-        col("students").insert_one(deepcopy(student))
-    except Exception as e:
-        logger.error(f"Помилка додавання учня: {e}")
 
-def db_delete_student(name: str):
-    if not db_connected: return
+def db_insert(name: str, doc: dict) -> bool:
+    if not ensure_db():
+        return False
     try:
-        col("students").delete_one({"name": name})
-    except:
-        pass
+        mdb[name].insert_one(deepcopy(doc))
+        return True
+    except Exception as e:
+        _mark_db_failed(e, f"insert {name}")
+        return False
+
+
+def db_delete_doc(name: str, doc: dict) -> bool:
+    if not ensure_db():
+        return False
+    try:
+        return mdb[name].delete_one(doc).deleted_count > 0
+    except Exception as e:
+        _mark_db_failed(e, f"delete {name}")
+        return False
+
+
+def db_get_students() -> list:
+    return db_list("students")
+
 
 def db_find_student_by_phone(phone: str):
-    if not db_connected: return None
+    if not ensure_db():
+        return None
     try:
-        return col("students").find_one({"student_phone": phone}, {"_id": 0})
-    except:
+        return mdb["students"].find_one({"student_phone": phone}, {"_id": 0})
+    except Exception as e:
+        _mark_db_failed(e, "find student")
         return None
 
-def db_get_schedule() -> list:
-    if not db_connected: return []
-    try:
-        return list(col("schedule").find({}, {"_id": 0}))
-    except:
-        return []
-
-def db_add_schedule(entry: dict):
-    if not db_connected: return
-    try:
-        col("schedule").insert_one(deepcopy(entry))
-    except:
-        pass
-
-def db_delete_schedule(day: str, time: str, group: str):
-    if not db_connected: return
-    try:
-        col("schedule").delete_one({"day": day, "time": time, "group": group})
-    except:
-        pass
-
-def db_get_homework() -> list:
-    if not db_connected: return []
-    try:
-        return list(col("homework").find({}, {"_id": 0}))
-    except:
-        return []
-
-def db_add_homework(hw: dict):
-    if not db_connected: return
-    try:
-        col("homework").insert_one(deepcopy(hw))
-    except:
-        pass
-
-def db_delete_homework(group: str, task: str):
-    if not db_connected: return
-    try:
-        col("homework").delete_one({"group": group, "task": task})
-    except:
-        pass
-
-def db_get_news() -> list:
-    if not db_connected: return []
-    try:
-        return list(col("news").find({}, {"_id": 0}))
-    except:
-        return []
-
-def db_add_news(item: dict):
-    if not db_connected: return
-    try:
-        col("news").insert_one(deepcopy(item))
-    except:
-        pass
-
-def db_delete_news(title: str, date: str):
-    if not db_connected: return
-    try:
-        col("news").delete_one({"title": title, "date": date})
-    except:
-        pass
-
-def db_get_materials() -> list:
-    if not db_connected: return []
-    try:
-        return list(col("materials").find({}, {"_id": 0}))
-    except:
-        return []
-
-def db_add_material(mat: dict):
-    if not db_connected: return
-    try:
-        col("materials").insert_one(deepcopy(mat))
-    except:
-        pass
-
-def db_delete_material(title: str, link: str):
-    if not db_connected: return
-    try:
-        col("materials").delete_one({"title": title, "link": link})
-    except:
-        pass
-
-def db_get_tournaments() -> list:
-    if not db_connected: return []
-    try:
-        return list(col("tournaments").find({}, {"_id": 0}))
-    except:
-        return []
-
-def db_add_tournament(t: dict):
-    if not db_connected: return
-    try:
-        col("tournaments").insert_one(deepcopy(t))
-    except:
-        pass
-
-def db_delete_tournament(title: str, date: str):
-    if not db_connected: return
-    try:
-        col("tournaments").delete_one({"title": title, "date": date})
-    except:
-        pass
 
 def db_get_parents() -> dict:
-    if not db_connected: return {}
-    try:
-        result = {}
-        for p in col("parents").find({}, {"_id": 0}):
-            result[p["pid"]] = {
-                "name": p["name"],
-                "student": p.get("student", ""),
-                "group": p.get("group", ""),
-                "rank": p.get("rank", ""),
-            }
-        return result
-    except:
-        return {}
+    result = {}
+    for p in db_list("parents"):
+        result[p["pid"]] = {
+            "name": p.get("name", ""),
+            "student": p.get("student", ""),
+            "group": p.get("group", ""),
+            "rank": p.get("rank", ""),
+        }
+    return result
 
-def db_upsert_parent(pid: str, name: str, student: str = "", group: str = "", rank: str = ""):
-    if not db_connected: return
-    try:
-        col("parents").update_one(
-            {"pid": pid},
-            {"$set": {"pid": pid, "name": name, "student": student, "group": group, "rank": rank}},
-            upsert=True
-        )
-    except:
-        pass
 
-def db_link_parent_to_student(pid: str, student_name: str, group: str, rank: str):
-    if not db_connected: return
+def db_upsert_parent(pid: str, name: str):
+    if not ensure_db():
+        return
     try:
-        col("parents").update_one(
+        mdb["parents"].update_one(
             {"pid": pid},
-            {"$set": {"student": student_name, "group": group, "rank": rank}}
+            {"$setOnInsert": {"pid": pid, "student": "", "group": "", "rank": ""},
+             "$set": {"name": name}},
+            upsert=True,
         )
-    except:
-        pass
+    except Exception as e:
+        _mark_db_failed(e, "upsert parent")
+
+
+def db_link_parent_to_student(pid: str, student_name: str, group: str, rank: str) -> bool:
+    if not ensure_db():
+        return False
+    try:
+        mdb["parents"].update_one(
+            {"pid": pid},
+            {"$set": {"student": student_name, "group": group, "rank": rank}},
+        )
+        return True
+    except Exception as e:
+        _mark_db_failed(e, "link parent")
+        return False
+
 
 def db_get_student_users() -> dict:
-    if not db_connected: return {}
-    try:
-        result = {}
-        for s in col("student_users").find({}, {"_id": 0}):
-            result[s["uid"]] = {
-                "name": s["name"],
-                "student_name": s.get("student_name", ""),
-                "group": s.get("group", ""),
-                "rank": s.get("rank", ""),
-            }
-        return result
-    except:
-        return {}
+    result = {}
+    for s in db_list("student_users"):
+        result[s["uid"]] = {
+            "name": s.get("name", ""),
+            "student_name": s.get("student_name", ""),
+            "group": s.get("group", ""),
+            "rank": s.get("rank", ""),
+        }
+    return result
+
 
 def db_upsert_student_user(uid: str, name: str, student_name: str = "", group: str = "", rank: str = ""):
-    if not db_connected: return
+    if not ensure_db():
+        return
     try:
-        col("student_users").update_one(
+        mdb["student_users"].update_one(
             {"uid": uid},
-            {"$set": {"uid": uid, "name": name, "student_name": student_name, "group": group, "rank": rank}},
-            upsert=True
+            {"$set": {"uid": uid, "name": name, "student_name": student_name,
+                      "group": group, "rank": rank}},
+            upsert=True,
         )
-    except:
-        pass
+    except Exception as e:
+        _mark_db_failed(e, "upsert student user")
+
 
 def db_get_attendance() -> dict:
-    if not db_connected: return {}
-    try:
-        result = {}
-        for a in col("attendance").find({}, {"_id": 0}):
-            result[a["key"]] = a
-        return result
-    except:
-        return {}
+    result = {}
+    for a in db_list("attendance"):
+        result[a["key"]] = a
+    return result
 
-def db_save_attendance(key: str, record: dict):
-    if not db_connected: return
+
+def db_save_attendance(key: str, record: dict) -> bool:
+    if not ensure_db():
+        return False
     try:
         data = deepcopy(record)
         data["key"] = key
-        col("attendance").update_one({"key": key}, {"$set": data}, upsert=True)
-    except:
-        pass
+        mdb["attendance"].update_one({"key": key}, {"$set": data}, upsert=True)
+        return True
+    except Exception as e:
+        _mark_db_failed(e, "save attendance")
+        return False
+
 
 # ─────────────────────────────────────────────
-# HEALTH SERVER ДЛЯ RENDER
+# СТАНИ КОРИСТУВАЧІВ (кеш у пам'яті + збереження в MongoDB)
+# ─────────────────────────────────────────────
+_states: dict = {}  # uid -> (state, tmp)
+
+
+def get_state(uid: int):
+    if uid in _states:
+        return _states[uid][0]
+    if ensure_db():
+        try:
+            doc = mdb["bot_states"].find_one({"uid": uid}, {"_id": 0})
+            if doc:
+                _states[uid] = (doc.get("state"), doc.get("tmp") or {})
+                return _states[uid][0]
+        except Exception as e:
+            _mark_db_failed(e, "get_state")
+    return None
+
+
+def get_tmp(uid: int) -> dict:
+    get_state(uid)
+    return (_states.get(uid) or (None, {}))[1] or {}
+
+
+def set_state(uid: int, state, tmp: dict = None):
+    tmp = tmp or {}
+    _states[uid] = (state, tmp)
+    if ensure_db():
+        try:
+            mdb["bot_states"].update_one(
+                {"uid": uid},
+                {"$set": {"uid": uid, "state": state, "tmp": tmp}},
+                upsert=True,
+            )
+        except Exception as e:
+            _mark_db_failed(e, "set_state")
+
+
+# ─────────────────────────────────────────────
+# HEALTH SERVER + САМОПІНГ + WATCHDOG
 # ─────────────────────────────────────────────
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self.send_response(200)
-            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
-            
-            status_text = f"""<html><body>
-            <h1>♟️ Chess Trainer Bot</h1>
-            <p>Status: <span style="color:green;"><b>ALIVE</b></span></p>
-            <p>DB: {'✅ Connected' if db_connected else '❌ Disconnected'}</p>
-            <p>Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-            </body></html>"""
-            
-            self.wfile.write(status_text.encode('utf-8'))
+            html = (
+                "<html><body><h1>♟️ Chess Trainer Bot v5.6</h1>"
+                "<p>Status: <b style='color:green'>ALIVE</b></p>"
+                f"<p>DB: {'✅ Connected' if db_connected else '❌ Disconnected'}</p>"
+                f"<p>Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>"
+                "</body></html>"
+            )
+            self.wfile.write(html.encode("utf-8"))
         except Exception as e:
             logger.error(f"Health check error: {e}")
-            
+
     def do_HEAD(self):
         self.send_response(200)
         self.end_headers()
-        
+
     def log_message(self, format, *args):
         pass
 
-def run_health_server():
+
+def start_health_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    logger.info(f"✅ Health server запущено на порту {port}")
-    server.serve_forever()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logger.info(f"✅ Health server на порту {port}")
+
+
+def self_ping_loop():
+    """Раз на 10 хв стукаємо у власний публічний URL, щоб Render не присипляв сервіс."""
+    if not SELF_URL:
+        logger.warning("⚠️ RENDER_EXTERNAL_URL не задано — самопінг вимкнено. "
+                       "Налаштуйте UptimeRobot на URL сервісу.")
+        return
+    while True:
+        time.sleep(600)
+        try:
+            urllib.request.urlopen(SELF_URL, timeout=20).read(64)
+            logger.info("🏓 self-ping OK")
+        except Exception as e:
+            logger.warning(f"self-ping не вдався: {e}")
+
+
+def db_watchdog_loop():
+    """Раз на 60 с перевіряє зв'язок із MongoDB і перепідключається при потребі."""
+    global db_connected
+    while True:
+        time.sleep(60)
+        try:
+            if db_connected:
+                mongo_client.admin.command("ping")
+            else:
+                init_mongo()
+        except Exception as e:
+            logger.warning(f"watchdog: втрачено зв'язок із MongoDB ({e})")
+            db_connected = False
+            init_mongo()
+
 
 # ─────────────────────────────────────────────
-# HELPERS — групові розсилки
+# HELPERS
 # ─────────────────────────────────────────────
 def group_matches(user_group: str, user_rank: str, target_group: str) -> bool:
     if not target_group or target_group.lower() in ("всі", "all", ""):
         return True
-    target_lower = target_group.lower()
-    return (user_group.lower() == target_lower or
-            user_rank.lower() == target_lower or
-            target_lower in user_group.lower() or
-            target_lower in user_rank.lower())
+    t = target_group.lower()
+    return (user_group.lower() == t or user_rank.lower() == t
+            or t in user_group.lower() or t in user_rank.lower())
 
-def notify_group(bot, target_group: str, text: str):
-    if not db_connected:
-        logger.warning("⚠️ Розсилка неможлива: немає підключення до БД")
+
+def is_trainer(user_id: int) -> bool:
+    return user_id == TRAINER_ID
+
+
+def send(chat_id, text, kb=None, **kw):
+    """Надсилає текст, ділячи довгі повідомлення; клавіатура — на останньому шматку."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3500:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    if not chunks:
+        chunks = [text or "—"]
+    for i, ch in enumerate(chunks):
+        last = i == len(chunks) - 1
+        bot.send_message(chat_id, ch.rstrip(), reply_markup=kb if last else None, **kw)
+
+
+def notify_group(target_group: str, text: str) -> int:
+    if not ensure_db():
+        logger.warning("⚠️ Розсилка неможлива: немає БД")
         return 0
     sent = 0
     for pid, info in db_get_parents().items():
         if group_matches(info.get("group", ""), info.get("rank", ""), target_group):
             try:
-                bot.send_message(chat_id=int(pid), text=text)
+                bot.send_message(int(pid), text)
                 sent += 1
-                time.sleep(0.05)  # Захист від флуду
+                time.sleep(0.05)
             except Exception as e:
-                logger.error(f"Помилка при надіслані батькові {pid}: {e}")
+                logger.error(f"Батькові {pid}: {e}")
     for uid, info in db_get_student_users().items():
         if group_matches(info.get("group", ""), info.get("rank", ""), target_group):
             try:
-                bot.send_message(chat_id=int(uid), text=text)
+                bot.send_message(int(uid), text)
                 sent += 1
-                time.sleep(0.05)  # Захист від флуду
+                time.sleep(0.05)
             except Exception as e:
-                logger.error(f"Помилка при надіслані учню {uid}: {e}")
+                logger.error(f"Учню {uid}: {e}")
     return sent
 
-def notify_all(bot, text: str):
-    return notify_group(bot, "", text)
 
-# ─────────────────────────────────────────────
-# ПЕРЕВІРКА РОЛІ
-# ─────────────────────────────────────────────
-def is_trainer(user_id: int) -> bool:
-    return user_id == TRAINER_ID
+def notify_all(text: str) -> int:
+    return notify_group("", text)
+
+
+def kb_of(*rows):
+    k = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    for r in rows:
+        k.add(*r)
+    return k
+
 
 # ─────────────────────────────────────────────
 # КЛАВІАТУРИ
 # ─────────────────────────────────────────────
 def main_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("📋 Список учнів", "📅 Розклад занять")
-    keyboard.add("📚 Домашні завдання", "📢 Новини/Оголошення")
-    keyboard.add("🎓 Матеріали", "💬 Чат з батьками")
-    keyboard.add("✅ Відвідуваність", "🏆 Турніри")
-    return keyboard
+    return kb_of(("📋 Список учнів", "📅 Розклад занять"),
+                 ("📚 Домашні завдання", "📢 Новини/Оголошення"),
+                 ("🎓 Матеріали", "💬 Чат з батьками"),
+                 ("✅ Відвідуваність", "🏆 Турніри"))
+
 
 def back_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("⬅️ Головне меню")
-    return keyboard
+    return kb_of(("⬅️ Головне меню",))
+
 
 def students_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("➕ Додати учня", "🗑 Видалити учня")
-    keyboard.add("📄 Показати всіх", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("➕ Додати учня", "🗑 Видалити учня"), ("📄 Показати всіх", "⬅️ Головне меню"))
+
 
 def schedule_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("➕ Додати заняття", "📋 Показати розклад")
-    keyboard.add("🗑 Видалити заняття", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("➕ Додати заняття", "📋 Показати розклад"), ("🗑 Видалити заняття", "⬅️ Головне меню"))
+
 
 def homework_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("➕ Задати домашнє", "📋 Показати завдання")
-    keyboard.add("🗑 Видалити завдання", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("➕ Задати домашнє", "📋 Показати завдання"), ("🗑 Видалити завдання", "⬅️ Головне меню"))
+
 
 def news_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("➕ Додати новину", "📋 Показати новини")
-    keyboard.add("🗑 Видалити новину", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("➕ Додати новину", "📋 Показати новини"), ("🗑 Видалити новину", "⬅️ Головне меню"))
+
 
 def materials_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("➕ Додати матеріал", "📋 Показати матеріали")
-    keyboard.add("🗑 Видалити матеріал", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("➕ Додати матеріал", "📋 Показати матеріали"), ("🗑 Видалити матеріал", "⬅️ Головне меню"))
+
 
 def chat_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("📣 Розіслати всім батькам", "👥 Список батьків")
-    keyboard.add("🔗 Прив'язати батька до учня", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("📣 Розіслати всім батькам", "👥 Список батьків"),
+                 ("🔗 Прив'язати батька до учня", "⬅️ Головне меню"))
+
 
 def attendance_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("📝 Відмітити відвідуваність", "📊 Статистика відвідуваності")
-    keyboard.add("📋 Журнал за датою", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("📝 Відмітити відвідуваність", "📊 Статистика відвідуваності"),
+                 ("📋 Журнал за датою", "⬅️ Головне меню"))
+
 
 def tournaments_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("➕ Додати турнір", "📋 Показати турніри")
-    keyboard.add("🗑 Видалити турнір", "⬅️ Головне меню")
-    return keyboard
+    return kb_of(("➕ Додати турнір", "📋 Показати турніри"), ("🗑 Видалити турнір", "⬅️ Головне меню"))
+
 
 def parent_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("📅 Розклад занять", "📚 Домашні завдання")
-    keyboard.add("✅ Відвідуваність дитини", "🏆 Турніри")
-    return keyboard
+    return kb_of(("📅 Розклад занять", "📚 Домашні завдання"), ("✅ Відвідуваність дитини", "🏆 Турніри"))
+
 
 def student_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("📅 Розклад занять", "📚 Домашні завдання")
-    keyboard.add("✅ Моя відвідуваність", "🎓 Навчальні матеріали")
-    keyboard.add("🏆 Турніри")
-    return keyboard
+    return kb_of(("📅 Розклад занять", "📚 Домашні завдання"),
+                 ("✅ Моя відвідуваність", "🎓 Навчальні матеріали"), ("🏆 Турніри",))
+
 
 def role_keyboard():
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add("♟️ Я учень")
-    keyboard.add("👨‍👩‍👦 Я батько/мати")
-    return keyboard
+    return kb_of(("♟️ Я учень",), ("👨‍👩‍👦 Я батько/мати",))
+
 
 # ─────────────────────────────────────────────
-# BOT INSTANCE
+# BOT + РОУТЕР СТАНІВ
 # ─────────────────────────────────────────────
-bot = telebot.TeleBot(BOT_TOKEN, threaded=False)  # threaded=False для стабільності на Render
+bot = telebot.TeleBot(BOT_TOKEN or "0:placeholder", threaded=False)
 
-# Зберігаємо стан користувача
-user_states = {}
+STATE_HANDLERS = {}
+
+
+def state_handler(name):
+    def deco(fn):
+        STATE_HANDLERS[name] = fn
+        return fn
+    return deco
+
+
+def go_main(uid):
+    set_state(uid, "main_menu")
+    send(uid, "Головне меню:", main_keyboard())
+
+
+def db_down(uid, kb=None):
+    send(uid, "⚠️ База даних тимчасово недоступна, пробую відновити зв'язок. Спробуйте за хвилину.", kb)
+
 
 # ─────────────────────────────────────────────
-# ДЕКОРАТОР ДЛЯ ПЕРЕВІРКИ БД
+# /start, /menu
 # ─────────────────────────────────────────────
-def check_db_connection(message):
-    """Перевіряє підключення до БД перед виконанням дій"""
-    if not db_connected:
-        bot.reply_to(message, "⚠️ База даних тимчасово недоступна. Спробуйте пізніше.")
-        return False
-    return True
-
-# ─────────────────────────────────────────────
-# /start
-# ─────────────────────────────────────────────
-@bot.message_handler(commands=['start'])
+@bot.message_handler(commands=["start", "menu"])
 def start(message):
-    user_id = message.from_user.id
+    uid = message.from_user.id
     user = message.from_user
 
-    if is_trainer(user_id):
-        bot.send_message(
-            user_id,
-            f"♟️ Вітаємо, тренере {user.first_name}!\n\nОберіть розділ 👇",
-            reply_markup=main_keyboard()
-        )
-        user_states[user_id] = "main_menu"
+    if is_trainer(uid):
+        set_state(uid, "main_menu")
+        send(uid, f"♟️ Вітаємо, тренере {user.first_name}!\n\nОберіть розділ 👇", main_keyboard())
         return
 
-    if not db_connected:
-        bot.send_message(
-            user_id,
-            f"👋 Вітаємо, {user.first_name}!\n\n"
-            "⚠️ База даних тимчасово недоступна. Будь ласка, спробуйте пізніше.",
-            reply_markup=types.ReplyKeyboardRemove()
-        )
+    if not ensure_db():
+        send(uid, f"👋 Вітаємо, {user.first_name}!\n\n⚠️ База даних тимчасово недоступна. Спробуйте за хвилину.",
+             types.ReplyKeyboardRemove())
         return
 
-    if str(user_id) in db_get_student_users():
-        info = db_get_student_users()[str(user_id)]
-        bot.send_message(
-            user_id,
-            f"♟️ Вітаємо, {info['student_name']}!\n"
-            f"👥 Група: {info.get('group','')} | 🏅 Розряд: {info.get('rank','')}",
-            reply_markup=student_keyboard()
-        )
-        user_states[user_id] = "student_menu"
+    s_users = db_get_student_users()
+    if str(uid) in s_users:
+        info = s_users[str(uid)]
+        set_state(uid, "student_menu")
+        send(uid, f"♟️ Вітаємо, {info['student_name']}!\n"
+                  f"👥 Група: {info.get('group', '')} | 🏅 Розряд: {info.get('rank', '')}",
+             student_keyboard())
         return
 
-    if str(user_id) in db_get_parents():
-        info = db_get_parents()[str(user_id)]
-        bot.send_message(
-            user_id,
-            f"👋 Вітаємо, {user.first_name}!\n"
-            f"👤 Дитина: {info.get('student') or 'ще не прив`язано'}",
-            reply_markup=parent_keyboard()
-        )
-        user_states[user_id] = "parent_menu"
+    parents = db_get_parents()
+    if str(uid) in parents:
+        info = parents[str(uid)]
+        set_state(uid, "parent_menu")
+        send(uid, f"👋 Вітаємо, {user.first_name}!\n👤 Дитина: {info.get('student') or 'ще не прив’язано'}",
+             parent_keyboard())
         return
 
-    bot.send_message(
-        user_id,
-        f"👋 Вітаємо, {user.first_name}!\n\nБудь ласка, оберіть хто ви:",
-        reply_markup=role_keyboard()
-    )
-    user_states[user_id] = "choose_role"
+    set_state(uid, "choose_role")
+    send(uid, f"👋 Вітаємо, {user.first_name}!\n\nБудь ласка, оберіть хто ви:", role_keyboard())
+
 
 # ─────────────────────────────────────────────
-# ВИБІР РОЛІ
+# ВИБІР РОЛІ / РЕЄСТРАЦІЯ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "choose_role")
+@state_handler("choose_role")
 def choose_role(message):
-    user_id = message.from_user.id
+    uid = message.from_user.id
     text = message.text
 
     if text == "♟️ Я учень":
-        bot.send_message(
-            user_id,
-            "📱 Введіть ваш номер телефону який вказав тренер при реєстрації:\n\nФормат: +380991234567",
-            reply_markup=types.ReplyKeyboardMarkup(resize_keyboard=True).add("⬅️ Назад")
-        )
-        user_states[user_id] = "register_student"
-
+        set_state(uid, "register_student")
+        send(uid, "📱 Введіть номер телефону, який вказав тренер при реєстрації:\n\nФормат: +380991234567",
+             kb_of(("⬅️ Назад",)))
     elif text == "👨‍👩‍👦 Я батько/мати":
-        if db_connected:
-            db_upsert_parent(str(user_id), message.from_user.full_name)
-        bot.send_message(
-            user_id,
-            "✅ Ви зареєстровані як батько/мати!\n\n"
-            "Тренер прив'яже вас до вашої дитини.\n"
-            "До того часу ви можете переглядати розклад та домашні завдання.",
-            reply_markup=parent_keyboard()
-        )
-        user_states[user_id] = "parent_menu"
+        if not ensure_db():
+            db_down(uid, role_keyboard())
+            return
+        db_upsert_parent(str(uid), message.from_user.full_name)
+        set_state(uid, "parent_menu")
+        send(uid, "✅ Ви зареєстровані як батько/мати!\n\nТренер прив'яже вас до вашої дитини.\n"
+                  "До того часу ви можете переглядати розклад та домашні завдання.",
+             parent_keyboard())
+    else:
+        send(uid, "Оберіть, будь ласка, кнопкою:", role_keyboard())
 
-# ─────────────────────────────────────────────
-# РЕЄСТРАЦІЯ УЧНЯ
-# ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "register_student")
+
+@state_handler("register_student")
 def register_student(message):
-    user_id = message.from_user.id
-    text = message.text.strip()
+    uid = message.from_user.id
+    text = (message.text or "").strip()
 
     if text == "⬅️ Назад":
-        bot.send_message(user_id, "Оберіть роль:", reply_markup=role_keyboard())
-        user_states[user_id] = "choose_role"
+        set_state(uid, "choose_role")
+        send(uid, "Оберіть роль:", role_keyboard())
         return
-
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна. Спробуйте пізніше.")
+    if not ensure_db():
+        db_down(uid)
         return
 
     student = db_find_student_by_phone(text)
     if not student:
-        bot.send_message(
-            user_id,
-            "❌ Номер телефону не знайдено в базі.\n\n"
-            "Перевірте номер або зверніться до тренера.\n\nСпробуйте ще раз:",
-            reply_markup=types.ReplyKeyboardMarkup(resize_keyboard=True).add("⬅️ Назад")
-        )
+        send(uid, "❌ Номер телефону не знайдено в базі.\n\nПеревірте номер або зверніться до тренера.\n\n"
+                  "Спробуйте ще раз:", kb_of(("⬅️ Назад",)))
         return
 
-    db_upsert_student_user(
-        str(user_id), message.from_user.full_name,
-        student["name"],
-        student.get("group", ""),
-        student.get("rank", "")
-    )
-    bot.send_message(
-        user_id,
-        f"✅ Вітаємо, {student['name']}!\n\n"
-        f"👥 Ваша група: {student.get('group', '—')}\n"
-        f"🏅 Розряд: {student.get('rank', '—')}\n\n"
-        "Тепер ви маєте доступ до розкладу, домашніх завдань та матеріалів ♟️",
-        reply_markup=student_keyboard()
-    )
-    user_states[user_id] = "student_menu"
+    db_upsert_student_user(str(uid), message.from_user.full_name, student["name"],
+                           student.get("group", ""), student.get("rank", ""))
+    set_state(uid, "student_menu")
+    send(uid, f"✅ Вітаємо, {student['name']}!\n\n👥 Ваша група: {student.get('group', '—')}\n"
+              f"🏅 Розряд: {student.get('rank', '—')}\n\n"
+              "Тепер ви маєте доступ до розкладу, домашніх завдань та матеріалів ♟️",
+         student_keyboard())
+
+
+# ─────────────────────────────────────────────
+# СПІЛЬНІ ПЕРЕГЛЯДИ ДЛЯ УЧНЯ / БАТЬКА
+# ─────────────────────────────────────────────
+DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
+
+
+def view_schedule(uid, grp, rank, kb, title_suffix=""):
+    items = [s for s in db_list("schedule") if group_matches(grp, rank, s.get("group", ""))]
+    if not items:
+        send(uid, "📭 Занять для вашої групи не знайдено.", kb)
+        return
+    items.sort(key=lambda x: DAYS.index(x["day"]) if x.get("day") in DAYS else 9)
+    msg = f"📅 Розклад занять{title_suffix}:\n\n" + "".join(
+        f"📌 {s['day']} {s['time']} — {s['group']} ({s['place']})\n" for s in items)
+    send(uid, msg, kb)
+
+
+def view_homework(uid, grp, rank, kb, title_suffix=""):
+    items = [h for h in db_list("homework") if group_matches(grp, rank, h.get("group", ""))]
+    if not items:
+        send(uid, "📭 Домашніх завдань для вашої групи немає.", kb)
+        return
+    msg = f"📚 Домашні завдання{title_suffix}:\n\n"
+    for i, h in enumerate(items, 1):
+        msg += f"{i}. [{h['group']}] {h['task']}\n   📅 До: {h['deadline']}\n\n"
+    send(uid, msg, kb)
+
+
+def view_tournaments(uid, grp, rank, kb):
+    items = [t for t in db_list("tournaments") if group_matches(grp, rank, t.get("for_group", ""))]
+    if not items:
+        send(uid, "📭 Турнірів для вашої групи немає.", kb)
+        return
+    msg = "🏆 Турніри:\n\n"
+    for i, t in enumerate(items, 1):
+        msg += (f"{i}. {t['title']}\n   📅 {t['date']}\n   📍 {t['place']}\n"
+                f"   👥 Для: {t.get('for_group', 'Всі')}\n   ℹ️ {t['info']}\n\n")
+    send(uid, msg, kb)
+
+
+def attendance_counts(student_name):
+    present = absent = 0
+    for rec in db_get_attendance().values():
+        if student_name in rec.get("present", []):
+            present += 1
+        elif student_name in rec.get("absent", []):
+            absent += 1
+    total = present + absent
+    return present, absent, (round(present / total * 100) if total else 0)
+
 
 # ─────────────────────────────────────────────
 # МЕНЮ УЧНЯ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "student_menu")
+@state_handler("student_menu")
 def student_menu_handler(message):
-    user_id = message.from_user.id
+    uid = message.from_user.id
     text = message.text
+    kb = student_keyboard()
 
-    if text == "⬅️ Головне меню":
-        if is_trainer(user_id):
-            bot.send_message(user_id, "Меню тренера:", reply_markup=main_keyboard())
-            user_states[user_id] = "main_menu"
+    if not ensure_db():
+        db_down(uid, kb)
         return
 
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=student_keyboard())
+    info = db_get_student_users().get(str(uid))
+    if not info:
+        start(message)
         return
-
-    uid = str(user_id)
-    info = db_get_student_users().get(uid, {})
-    student_name = info.get("student_name", "")
-    student_group = info.get("group", "")
-    student_rank = info.get("rank", "")
+    name, grp, rank = info.get("student_name", ""), info.get("group", ""), info.get("rank", "")
 
     if text == "📅 Розклад занять":
-        schedule = db_get_schedule()
-        my_schedule = [s for s in schedule if group_matches(student_group, student_rank, s.get("group", ""))]
-        if not my_schedule:
-            bot.send_message(user_id, "📭 Занять для вашої групи не знайдено.", reply_markup=student_keyboard())
-        else:
-            days_order = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
-            sorted_s = sorted(my_schedule, key=lambda x: days_order.index(x["day"]) if x["day"] in days_order else 9)
-            msg = f"📅 Розклад для групи {student_group}:\n\n" + "".join(
-                f"📌 {s['day']} {s['time']} — {s['group']} ({s['place']})\n" for s in sorted_s)
-            bot.send_message(user_id, msg, reply_markup=student_keyboard())
-
+        view_schedule(uid, grp, rank, kb, f" для групи {grp}")
     elif text == "📚 Домашні завдання":
-        homework = db_get_homework()
-        my_hw = [h for h in homework if group_matches(student_group, student_rank, h.get("group", ""))]
-        if not my_hw:
-            bot.send_message(user_id, "📭 Домашніх завдань для вашої групи немає.", reply_markup=student_keyboard())
-        else:
-            msg = f"📚 Домашні завдання для групи {student_group}:\n\n"
-            for i, h in enumerate(my_hw, 1):
-                msg += f"{i}. [{h['group']}] {h['task']}\n   📅 До: {h['deadline']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=student_keyboard())
-
+        view_homework(uid, grp, rank, kb, f" для групи {grp}")
     elif text == "✅ Моя відвідуваність":
-        if not student_name:
-            bot.send_message(user_id, "⚠️ Помилка. Зверніться до тренера.", reply_markup=student_keyboard())
-            return
-        present_count = absent_count = 0
-        for record in db_get_attendance().values():
-            if student_name in record.get("present", []):
-                present_count += 1
-            elif student_name in record.get("absent", []):
-                absent_count += 1
-        total = present_count + absent_count
-        percent = round(present_count / total * 100) if total > 0 else 0
-        bot.send_message(
-            user_id,
-            f"✅ Моя відвідуваність\n\n"
-            f"👤 {student_name}\n"
-            f"👥 Група: {student_group} | 🏅 {student_rank}\n"
-            f"✔️ Був(ла): {present_count} занять\n"
-            f"❌ Пропустив(ла): {absent_count} занять\n"
-            f"📊 Відсоток: {percent}%",
-            reply_markup=student_keyboard()
-        )
-
+        p, a, pct = attendance_counts(name)
+        send(uid, f"✅ Моя відвідуваність\n\n👤 {name}\n👥 Група: {grp} | 🏅 {rank}\n"
+                  f"✔️ Був(ла): {p} занять\n❌ Пропустив(ла): {a} занять\n📊 Відсоток: {pct}%", kb)
     elif text == "🎓 Навчальні матеріали":
-        materials = db_get_materials()
-        if not materials:
-            bot.send_message(user_id, "📭 Матеріалів ще немає.", reply_markup=student_keyboard())
+        mats = db_list("materials")
+        if not mats:
+            send(uid, "📭 Матеріалів ще немає.", kb)
         else:
             msg = "🎓 Навчальні матеріали:\n\n"
-            for i, m in enumerate(materials, 1):
+            for i, m in enumerate(mats, 1):
                 msg += f"{i}. {m['title']}\n   🔗 {m['link']}\n   📁 {m['category']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=student_keyboard())
-
+            send(uid, msg, kb)
     elif text == "🏆 Турніри":
-        tournaments = db_get_tournaments()
-        my_tournaments = [t for t in tournaments
-                          if group_matches(student_group, student_rank, t.get("for_group", ""))]
-        if not my_tournaments:
-            bot.send_message(user_id, "📭 Турнірів для вашої групи немає.", reply_markup=student_keyboard())
-        else:
-            msg = "🏆 Турніри для вашої групи:\n\n"
-            for i, t in enumerate(my_tournaments, 1):
-                for_who = t.get("for_group", "Всі")
-                msg += f"{i}. {t['title']}\n   📅 {t['date']}\n   📍 {t['place']}\n   👥 Для: {for_who}\n   ℹ️ {t['info']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=student_keyboard())
+        view_tournaments(uid, grp, rank, kb)
+    else:
+        send(uid, "Оберіть пункт меню 👇", kb)
+
 
 # ─────────────────────────────────────────────
 # МЕНЮ БАТЬКІВ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "parent_menu")
+@state_handler("parent_menu")
 def parent_menu_handler(message):
-    user_id = message.from_user.id
+    uid = message.from_user.id
     text = message.text
+    kb = parent_keyboard()
 
-    if text == "⬅️ Головне меню":
-        if is_trainer(user_id):
-            bot.send_message(user_id, "Меню тренера:", reply_markup=main_keyboard())
-            user_states[user_id] = "main_menu"
+    if not ensure_db():
+        db_down(uid, kb)
         return
 
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=parent_keyboard())
+    info = db_get_parents().get(str(uid))
+    if info is None:
+        start(message)
         return
-
-    user_id_str = str(user_id)
-    parent_info = db_get_parents().get(user_id_str, {})
-    parent_group = parent_info.get("group", "")
-    parent_rank = parent_info.get("rank", "")
+    grp, rank, child = info.get("group", ""), info.get("rank", ""), info.get("student", "")
+    suffix = f" ({child})" if child else ""
 
     if text == "📅 Розклад занять":
-        schedule = db_get_schedule()
-        my_schedule = [s for s in schedule if group_matches(parent_group, parent_rank, s.get("group", ""))]
-        if not my_schedule:
-            bot.send_message(user_id, "📭 Розклад для вашої групи ще не додано.", reply_markup=parent_keyboard())
-        else:
-            days_order = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
-            sorted_s = sorted(my_schedule, key=lambda x: days_order.index(x["day"]) if x["day"] in days_order else 9)
-            child = parent_info.get("student", "")
-            msg = f"📅 Розклад занять{f' ({child})' if child else ''}:\n\n" + "".join(
-                f"📌 {s['day']} {s['time']} — {s['group']} ({s['place']})\n" for s in sorted_s)
-            bot.send_message(user_id, msg, reply_markup=parent_keyboard())
-
+        view_schedule(uid, grp, rank, kb, suffix)
     elif text == "📚 Домашні завдання":
-        homework = db_get_homework()
-        my_hw = [h for h in homework if group_matches(parent_group, parent_rank, h.get("group", ""))]
-        if not my_hw:
-            bot.send_message(user_id, "📭 Домашніх завдань для вашої групи немає.", reply_markup=parent_keyboard())
-        else:
-            child = parent_info.get("student", "")
-            msg = f"📚 Домашні завдання{f' ({child})' if child else ''}:\n\n"
-            for i, h in enumerate(my_hw, 1):
-                msg += f"{i}. [{h['group']}] {h['task']}\n   📅 До: {h['deadline']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=parent_keyboard())
-
+        view_homework(uid, grp, rank, kb, suffix)
     elif text == "✅ Відвідуваність дитини":
-        student_name = parent_info.get("student", "")
-        if not student_name:
-            bot.send_message(
-                user_id,
-                "⚠️ Вашу дитину ще не прив'язано.\nЗверніться до тренера.",
-                reply_markup=parent_keyboard()
-            )
+        if not child:
+            send(uid, "⚠️ Вашу дитину ще не прив'язано.\nЗверніться до тренера.", kb)
             return
-        present_count = absent_count = 0
-        for record in db_get_attendance().values():
-            if student_name in record.get("present", []):
-                present_count += 1
-            elif student_name in record.get("absent", []):
-                absent_count += 1
-        total = present_count + absent_count
-        percent = round(present_count / total * 100) if total > 0 else 0
-        bot.send_message(
-            user_id,
-            f"✅ Відвідуваність: {student_name}\n\n"
-            f"👥 Група: {parent_group} | 🏅 {parent_rank}\n"
-            f"✔️ Був(ла): {present_count} занять\n"
-            f"❌ Пропустив(ла): {absent_count} занять\n"
-            f"📊 Відсоток: {percent}%",
-            reply_markup=parent_keyboard()
-        )
-
+        p, a, pct = attendance_counts(child)
+        send(uid, f"✅ Відвідуваність: {child}\n\n👥 Група: {grp} | 🏅 {rank}\n"
+                  f"✔️ Був(ла): {p} занять\n❌ Пропустив(ла): {a} занять\n📊 Відсоток: {pct}%", kb)
     elif text == "🏆 Турніри":
-        tournaments = db_get_tournaments()
-        my_tournaments = [t for t in tournaments
-                          if group_matches(parent_group, parent_rank, t.get("for_group", ""))]
-        if not my_tournaments:
-            bot.send_message(user_id, "📭 Турнірів для вашої групи немає.", reply_markup=parent_keyboard())
-        else:
-            msg = "🏆 Турніри:\n\n"
-            for i, t in enumerate(my_tournaments, 1):
-                msg += f"{i}. {t['title']}\n   📅 {t['date']}\n   📍 {t['place']}\n   👥 Для: {t.get('for_group','Всі')}\n   ℹ️ {t['info']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=parent_keyboard())
+        view_tournaments(uid, grp, rank, kb)
+    else:
+        send(uid, "Оберіть пункт меню 👇", kb)
+
 
 # ─────────────────────────────────────────────
 # ГОЛОВНЕ МЕНЮ ТРЕНЕРА
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "main_menu")
-def main_menu_handler(message):
-    user_id = message.from_user.id
-    if not is_trainer(user_id):
-        if not db_connected:
-            bot.send_message(user_id, "⚠️ База даних недоступна.")
+def trainer_only(fn):
+    def wrapper(message):
+        if not is_trainer(message.from_user.id):
+            start(message)
             return
-        uid = str(user_id)
-        if uid in db_get_student_users():
-            bot.send_message(user_id, "Ваше меню:", reply_markup=student_keyboard())
-            user_states[user_id] = "student_menu"
-        else:
-            bot.send_message(user_id, "Ваше меню:", reply_markup=parent_keyboard())
-            user_states[user_id] = "parent_menu"
-        return
+        fn(message)
+    wrapper.__name__ = fn.__name__
+    return wrapper
 
+
+@state_handler("main_menu")
+@trainer_only
+def main_menu_handler(message):
+    uid = message.from_user.id
     text = message.text
-    if text == "📋 Список учнів":
-        bot.send_message(user_id, "👦 Управління учнями:", reply_markup=students_keyboard())
-        user_states[user_id] = "students_menu"
-    elif text == "📅 Розклад занять":
-        bot.send_message(user_id, "📅 Управління розкладом:", reply_markup=schedule_keyboard())
-        user_states[user_id] = "schedule_menu"
-    elif text == "📚 Домашні завдання":
-        bot.send_message(user_id, "📚 Домашні завдання:", reply_markup=homework_keyboard())
-        user_states[user_id] = "homework_menu"
-    elif text == "📢 Новини/Оголошення":
-        bot.send_message(user_id, "📢 Новини школи:", reply_markup=news_keyboard())
-        user_states[user_id] = "news_menu"
-    elif text == "🎓 Матеріали":
-        bot.send_message(user_id, "🎓 Навчальні матеріали:", reply_markup=materials_keyboard())
-        user_states[user_id] = "materials_menu"
+    sections = {
+        "📋 Список учнів": ("students_menu", "👦 Управління учнями:", students_keyboard),
+        "📅 Розклад занять": ("schedule_menu", "📅 Управління розкладом:", schedule_keyboard),
+        "📚 Домашні завдання": ("homework_menu", "📚 Домашні завдання:", homework_keyboard),
+        "📢 Новини/Оголошення": ("news_menu", "📢 Новини школи:", news_keyboard),
+        "🎓 Матеріали": ("materials_menu", "🎓 Навчальні матеріали:", materials_keyboard),
+        "✅ Відвідуваність": ("attendance_menu", "✅ Журнал відвідуваності:", attendance_keyboard),
+        "🏆 Турніри": ("tournaments_menu", "🏆 Управління турнірами:", tournaments_keyboard),
+    }
+    if text in sections:
+        st, title, kbf = sections[text]
+        set_state(uid, st)
+        send(uid, title, kbf())
     elif text == "💬 Чат з батьками":
-        parents_count = len(db_get_parents()) if db_connected else 0
-        bot.send_message(
-            user_id,
-            f"💬 Комунікація з батьками\n👥 Зареєстровано батьків: {parents_count}",
-            reply_markup=chat_keyboard()
-        )
-        user_states[user_id] = "chat_menu"
-    elif text == "✅ Відвідуваність":
-        bot.send_message(user_id, "✅ Журнал відвідуваності:", reply_markup=attendance_keyboard())
-        user_states[user_id] = "attendance_menu"
-    elif text == "🏆 Турніри":
-        bot.send_message(user_id, "🏆 Управління турнірами:", reply_markup=tournaments_keyboard())
-        user_states[user_id] = "tournaments_menu"
+        n = len(db_get_parents())
+        set_state(uid, "chat_menu")
+        send(uid, f"💬 Комунікація з батьками\n👥 Зареєстровано батьків: {n}", chat_keyboard())
+    else:
+        send(uid, "Оберіть розділ 👇", main_keyboard())
+
+
+# ─────────────────────────────────────────────
+# ВИДАЛЕННЯ (спільна логіка для всіх розділів)
+# ─────────────────────────────────────────────
+DELETE_KINDS = {
+    "students": dict(coll="students", label="учня", menu="students_menu", kb=students_keyboard,
+                     fmt=lambda s: f"{s.get('name', '?')} ({s.get('group', '—')})"),
+    "schedule": dict(coll="schedule", label="заняття", menu="schedule_menu", kb=schedule_keyboard,
+                     fmt=lambda s: f"{s.get('day', '')} {s.get('time', '')} — {s.get('group', '')} ({s.get('place', '')})"),
+    "homework": dict(coll="homework", label="завдання", menu="homework_menu", kb=homework_keyboard,
+                     fmt=lambda h: f"[{h.get('group', '')}] {h.get('task', '')} (до {h.get('deadline', '')})"),
+    "news": dict(coll="news", label="новину", menu="news_menu", kb=news_keyboard,
+                 fmt=lambda n: f"{n.get('title', '')} ({n.get('date', '')})"),
+    "materials": dict(coll="materials", label="матеріал", menu="materials_menu", kb=materials_keyboard,
+                      fmt=lambda m: f"{m.get('title', '')}"),
+    "tournaments": dict(coll="tournaments", label="турнір", menu="tournaments_menu", kb=tournaments_keyboard,
+                        fmt=lambda t: f"{t.get('title', '')} ({t.get('date', '')})"),
+}
+
+
+def start_delete(uid, kind):
+    cfg = DELETE_KINDS[kind]
+    items = db_list(cfg["coll"])
+    if not items:
+        send(uid, "📭 Видаляти нічого — список порожній.", cfg["kb"]())
+        return
+    msg = f"🗑 Яке саме {cfg['label']} видалити? Введіть номер:\n\n"
+    for i, it in enumerate(items, 1):
+        msg += f"{i}. {cfg['fmt'](it)}\n"
+    set_state(uid, "delete_pick", {"kind": kind})
+    send(uid, msg, kb_of(("⬅️ Скасувати",)))
+
+
+@state_handler("delete_pick")
+@trainer_only
+def delete_pick(message):
+    uid = message.from_user.id
+    kind = get_tmp(uid).get("kind")
+    cfg = DELETE_KINDS.get(kind)
+    if not cfg:
+        go_main(uid)
+        return
+    text = (message.text or "").strip()
+    if text in ("⬅️ Скасувати", "⬅️ Головне меню"):
+        set_state(uid, cfg["menu"])
+        send(uid, "Скасовано.", cfg["kb"]())
+        return
+    items = db_list(cfg["coll"])
+    if not text.isdigit() or not (1 <= int(text) <= len(items)):
+        send(uid, f"Введіть номер від 1 до {len(items)} або натисніть «Скасувати».")
+        return
+    item = items[int(text) - 1]
+    ok = db_delete_doc(cfg["coll"], item)
+    set_state(uid, cfg["menu"])
+    if ok:
+        send(uid, f"✅ Видалено: {cfg['fmt'](item)}", cfg["kb"]())
+    else:
+        send(uid, "❌ Не вдалося видалити (проблема з базою). Спробуйте ще раз.", cfg["kb"]())
+
 
 # ─────────────────────────────────────────────
 # УЧНІ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "students_menu")
+@state_handler("students_menu")
+@trainer_only
 def students_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-        return
-
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📄 Показати всіх":
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, students_keyboard())
+        return
+    if text == "📄 Показати всіх":
         students = db_get_students()
         if not students:
-            bot.send_message(user_id, "📭 Список учнів порожній.", reply_markup=students_keyboard())
-        else:
-            msg = "📋 Список учнів:\n\n"
-            for i, s in enumerate(students, 1):
-                msg += (f"{i}. {s['name']}\n"
-                        f"   🏅 {s.get('rank','—')} | 👥 {s.get('group','—')}\n"
-                        f"   👨‍👩‍👦 {s.get('parent_phone','—')} | 📱 {s.get('student_phone','—')}\n\n")
-            bot.send_message(user_id, msg, reply_markup=students_keyboard())
+            send(uid, "📭 Список учнів порожній.", students_keyboard())
+            return
+        msg = "📋 Список учнів:\n\n"
+        for i, s in enumerate(students, 1):
+            msg += (f"{i}. {s['name']}\n   🏅 {s.get('rank', '—')} | 👥 {s.get('group', '—')}\n"
+                    f"   👨‍👩‍👦 {s.get('parent_phone', '—')} | 📱 {s.get('student_phone', '—')}\n\n")
+        send(uid, msg, students_keyboard())
     elif text == "➕ Додати учня":
-        bot.send_message(
-            user_id,
-            "Введіть дані учня у форматі:\n"
-            "<b>Ім'я | Розряд | Група | Тел.батьків | Тел.учня</b>\n\n"
-            "Приклад:\nОлег Іванов | 1-2 розряд | 1-2 розряд | +380991234567 | +380671234567",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
-        user_states[user_id] = "add_student"
+        set_state(uid, "add_student")
+        send(uid, "Введіть дані учня у форматі:\n<b>Ім'я | Розряд | Група | Тел.батьків | Тел.учня</b>\n\n"
+                  "Приклад:\nОлег Іванов | 1-2 розряд | 1-2 розряд | +380991234567 | +380671234567",
+             back_keyboard(), parse_mode="HTML")
+    elif text == "🗑 Видалити учня":
+        start_delete(uid, "students")
+    else:
+        send(uid, "Оберіть дію 👇", students_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "add_student")
+
+@state_handler("add_student")
+@trainer_only
 def add_student(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=students_keyboard())
-        user_states[user_id] = "students_menu"
+    if not ensure_db():
+        db_down(uid, students_keyboard())
+        set_state(uid, "students_menu")
         return
-
     try:
         parts = [p.strip() for p in text.split("|")]
         if len(parts) < 4:
             raise ValueError(f"Потрібно мінімум 4 поля через |, отримано {len(parts)}")
         student = {
-            "name":          parts[0],
-            "rank":          parts[1],
-            "group":         parts[2],
-            "parent_phone":  parts[3],
+            "name": parts[0], "rank": parts[1], "group": parts[2], "parent_phone": parts[3],
             "student_phone": parts[4] if len(parts) > 4 else "",
-            "added":         datetime.now().strftime("%d.%m.%Y")
+            "added": datetime.now().strftime("%d.%m.%Y"),
         }
-        db_add_student(student)
-        msg = (f"✅ Учня {student['name']} успішно додано!\n\n"
-               f"🏅 Розряд: {student['rank']}\n"
-               f"👥 Група: {student['group']}\n")
-        if student["student_phone"]:
-            msg += f"\n📱 Учень може увійти через номер: {student['student_phone']}"
-        else:
-            msg += "\n⚠️ Телефон учня не вказано"
-        bot.send_message(user_id, msg, reply_markup=students_keyboard())
-        user_states[user_id] = "students_menu"
+        if not db_insert("students", student):
+            raise RuntimeError("не вдалося записати в базу")
+        msg = f"✅ Учня {student['name']} додано!\n\n🏅 Розряд: {student['rank']}\n👥 Група: {student['group']}\n"
+        msg += (f"\n📱 Учень може увійти через номер: {student['student_phone']}"
+                if student["student_phone"] else "\n⚠️ Телефон учня не вказано")
+        set_state(uid, "students_menu")
+        send(uid, msg, students_keyboard())
     except Exception as e:
-        bot.send_message(
-            user_id,
-            f"❌ Помилка: {e}\n\nФормат:\n<b>Ім'я | Розряд | Група | Тел.батьків | Тел.учня</b>",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
+        send(uid, f"❌ Помилка: {e}\n\nФормат:\n<b>Ім'я | Розряд | Група | Тел.батьків | Тел.учня</b>",
+             back_keyboard(), parse_mode="HTML")
+
 
 # ─────────────────────────────────────────────
 # РОЗКЛАД
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "schedule_menu")
+@state_handler("schedule_menu")
+@trainer_only
 def schedule_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-        return
-
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📋 Показати розклад":
-        schedule = db_get_schedule()
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, schedule_keyboard())
+        return
+    if text == "📋 Показати розклад":
+        schedule = db_list("schedule")
         if not schedule:
-            bot.send_message(user_id, "📭 Розклад порожній.", reply_markup=schedule_keyboard())
-        else:
-            days_order = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
-            sorted_s = sorted(schedule, key=lambda x: days_order.index(x["day"]) if x["day"] in days_order else 9)
-            msg = "📅 Розклад занять:\n\n" + "".join(
-                f"📌 {s['day']} {s['time']} — {s['group']} ({s['place']})\n" for s in sorted_s)
-            bot.send_message(user_id, msg, reply_markup=schedule_keyboard())
+            send(uid, "📭 Розклад порожній.", schedule_keyboard())
+            return
+        schedule.sort(key=lambda x: DAYS.index(x["day"]) if x.get("day") in DAYS else 9)
+        send(uid, "📅 Розклад занять:\n\n" + "".join(
+            f"📌 {s['day']} {s['time']} — {s['group']} ({s['place']})\n" for s in schedule),
+             schedule_keyboard())
     elif text == "➕ Додати заняття":
-        bot.send_message(
-            user_id,
-            "Введіть заняття у форматі:\n<b>День | Час | Група | Місце</b>\n\n"
-            "Приклад: Пн | 17:00 | 1-2 розряд | Зал №1",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
-        user_states[user_id] = "add_schedule"
+        set_state(uid, "add_schedule")
+        send(uid, "Введіть заняття у форматі:\n<b>День | Час | Група | Місце</b>\n\n"
+                  "Приклад: Пн | 17:00 | 1-2 розряд | Зал №1", back_keyboard(), parse_mode="HTML")
+    elif text == "🗑 Видалити заняття":
+        start_delete(uid, "schedule")
+    else:
+        send(uid, "Оберіть дію 👇", schedule_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "add_schedule")
+
+@state_handler("add_schedule")
+@trainer_only
 def add_schedule(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=schedule_keyboard())
-        user_states[user_id] = "schedule_menu"
-        return
-
     try:
         parts = [p.strip() for p in text.split("|")]
         if len(parts) < 4:
-            raise ValueError(f"Потрібно 4 поля")
+            raise ValueError("Потрібно 4 поля")
         entry = {"day": parts[0], "time": parts[1], "group": parts[2], "place": parts[3]}
-        db_add_schedule(entry)
-        notify_text = (
-            f"📅 Нова заняття в розкладі!\n\n"
-            f"📌 {entry['day']} о {entry['time']}\n"
-            f"📍 {entry['place']}"
-        )
-        sent = notify_group(bot, entry['group'], notify_text)
-        bot.send_message(
-            user_id,
-            f"✅ Заняття {entry['day']} {entry['time']} для групи {entry['group']} додано!\n"
-            f"📨 Надіслано {sent} повідомлень.",
-            reply_markup=schedule_keyboard()
-        )
-        user_states[user_id] = "schedule_menu"
+        if not db_insert("schedule", entry):
+            raise RuntimeError("не вдалося записати в базу")
+        sent = notify_group(entry["group"], f"📅 Нове заняття в розкладі!\n\n"
+                                            f"📌 {entry['day']} о {entry['time']}\n📍 {entry['place']}")
+        set_state(uid, "schedule_menu")
+        send(uid, f"✅ Заняття {entry['day']} {entry['time']} для групи {entry['group']} додано!\n"
+                  f"📨 Надіслано {sent} повідомлень.", schedule_keyboard())
     except Exception as e:
-        bot.send_message(
-            user_id,
-            f"❌ Помилка: {e}\n\nФормат: <b>День | Час | Група | Місце</b>",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
+        send(uid, f"❌ Помилка: {e}\n\nФормат: <b>День | Час | Група | Місце</b>",
+             back_keyboard(), parse_mode="HTML")
+
 
 # ─────────────────────────────────────────────
 # ДОМАШНІ ЗАВДАННЯ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "homework_menu")
+@state_handler("homework_menu")
+@trainer_only
 def homework_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-        return
-
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📋 Показати завдання":
-        homework = db_get_homework()
-        if not homework:
-            bot.send_message(user_id, "📭 Завдань немає.", reply_markup=homework_keyboard())
-        else:
-            msg = "📚 Домашні завдання:\n\n"
-            for i, h in enumerate(homework, 1):
-                msg += f"{i}. [{h['group']}] {h['task']}\n   📅 До: {h['deadline']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=homework_keyboard())
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, homework_keyboard())
+        return
+    if text == "📋 Показати завдання":
+        hw = db_list("homework")
+        if not hw:
+            send(uid, "📭 Завдань немає.", homework_keyboard())
+            return
+        msg = "📚 Домашні завдання:\n\n"
+        for i, h in enumerate(hw, 1):
+            msg += f"{i}. [{h['group']}] {h['task']}\n   📅 До: {h['deadline']}\n\n"
+        send(uid, msg, homework_keyboard())
     elif text == "➕ Задати домашнє":
-        bot.send_message(
-            user_id,
-            "Введіть завдання у форматі:\n<b>Група | Завдання | Дедлайн</b>\n\n"
-            "Приклад: 1-2 розряд | Вивчити захист Філідора | 15.03.2025",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
-        user_states[user_id] = "add_homework"
+        set_state(uid, "add_homework")
+        send(uid, "Введіть завдання у форматі:\n<b>Група | Завдання | Дедлайн</b>\n\n"
+                  "Приклад: 1-2 розряд | Вивчити захист Філідора | 15.03.2026",
+             back_keyboard(), parse_mode="HTML")
+    elif text == "🗑 Видалити завдання":
+        start_delete(uid, "homework")
+    else:
+        send(uid, "Оберіть дію 👇", homework_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "add_homework")
+
+@state_handler("add_homework")
+@trainer_only
 def add_homework(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=homework_keyboard())
-        user_states[user_id] = "homework_menu"
-        return
-
     try:
         parts = [p.strip() for p in text.split("|")]
         if len(parts) < 3:
             raise ValueError("Потрібно 3 поля")
         hw = {"group": parts[0], "task": parts[1], "deadline": parts[2],
               "created": datetime.now().strftime("%d.%m.%Y")}
-        db_add_homework(hw)
-        notify_text = (f"📚 Нове домашнє завдання!\n\n"
-                       f"👥 Група: {hw['group']}\n"
-                       f"📝 {hw['task']}\n"
-                       f"📅 До: {hw['deadline']}")
-        sent = notify_group(bot, hw["group"], notify_text)
-        bot.send_message(
-            user_id,
-            f"✅ Завдання для групи {hw['group']} додано!\n📨 Надіслано {sent} повідомлень.",
-            reply_markup=homework_keyboard()
-        )
-        user_states[user_id] = "homework_menu"
+        if not db_insert("homework", hw):
+            raise RuntimeError("не вдалося записати в базу")
+        sent = notify_group(hw["group"], f"📚 Нове домашнє завдання!\n\n👥 Група: {hw['group']}\n"
+                                         f"📝 {hw['task']}\n📅 До: {hw['deadline']}")
+        set_state(uid, "homework_menu")
+        send(uid, f"✅ Завдання для групи {hw['group']} додано!\n📨 Надіслано {sent} повідомлень.",
+             homework_keyboard())
     except Exception as e:
-        bot.send_message(
-            user_id,
-            f"❌ Помилка: {e}\n\nФормат: <b>Група | Завдання | Дедлайн</b>",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
+        send(uid, f"❌ Помилка: {e}\n\nФормат: <b>Група | Завдання | Дедлайн</b>",
+             back_keyboard(), parse_mode="HTML")
+
 
 # ─────────────────────────────────────────────
 # НОВИНИ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "news_menu")
+@state_handler("news_menu")
+@trainer_only
 def news_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-        return
-
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📋 Показати новини":
-        news = db_get_news()
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, news_keyboard())
+        return
+    if text == "📋 Показати новини":
+        news = db_list("news")
         if not news:
-            bot.send_message(user_id, "📭 Новин немає.", reply_markup=news_keyboard())
-        else:
-            msg = "📢 Новини:\n\n"
-            for i, n in enumerate(news, 1):
-                msg += f"{i}. {n['title']}\n   {n['text']}\n   📅 {n['date']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=news_keyboard())
+            send(uid, "📭 Новин немає.", news_keyboard())
+            return
+        msg = "📢 Новини:\n\n"
+        for i, n in enumerate(news, 1):
+            msg += f"{i}. {n['title']}\n   {n['text']}\n   📅 {n['date']}\n\n"
+        send(uid, msg, news_keyboard())
     elif text == "➕ Додати новину":
-        bot.send_message(
-            user_id,
-            "Введіть новину у форматі:\n<b>Заголовок | Текст</b>\n\n"
-            "💡 Новини надсилаються ВСІМ батькам і учням",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
-        user_states[user_id] = "add_news"
+        set_state(uid, "add_news")
+        send(uid, "Введіть новину у форматі:\n<b>Заголовок | Текст</b>\n\n"
+                  "💡 Новини надсилаються ВСІМ батькам і учням", back_keyboard(), parse_mode="HTML")
+    elif text == "🗑 Видалити новину":
+        start_delete(uid, "news")
+    else:
+        send(uid, "Оберіть дію 👇", news_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "add_news")
+
+@state_handler("add_news")
+@trainer_only
 def add_news(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=news_keyboard())
-        user_states[user_id] = "news_menu"
-        return
-
     try:
-        parts = [p.strip() for p in text.split("|")]
+        parts = [p.strip() for p in text.split("|", 1)]
         if len(parts) < 2:
             raise ValueError("Потрібно 2 поля")
-        news_item = {"title": parts[0], "text": parts[1], "date": datetime.now().strftime("%d.%m.%Y")}
-        db_add_news(news_item)
-        notify_text = f"📢 {news_item['title']}\n\n{news_item['text']}"
-        sent = notify_all(bot, notify_text)
-        bot.send_message(
-            user_id,
-            f"✅ Новину опубліковано! Надіслано {sent} повідомлень.",
-            reply_markup=news_keyboard()
-        )
-        user_states[user_id] = "news_menu"
+        item = {"title": parts[0], "text": parts[1], "date": datetime.now().strftime("%d.%m.%Y")}
+        if not db_insert("news", item):
+            raise RuntimeError("не вдалося записати в базу")
+        sent = notify_all(f"📢 {item['title']}\n\n{item['text']}")
+        set_state(uid, "news_menu")
+        send(uid, f"✅ Новину опубліковано! Надіслано {sent} повідомлень.", news_keyboard())
     except Exception as e:
-        bot.send_message(
-            user_id,
-            f"❌ Помилка: {e}\n\nФормат: <b>Заголовок | Текст</b>",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
+        send(uid, f"❌ Помилка: {e}\n\nФормат: <b>Заголовок | Текст</b>",
+             back_keyboard(), parse_mode="HTML")
+
 
 # ─────────────────────────────────────────────
 # МАТЕРІАЛИ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "materials_menu")
+@state_handler("materials_menu")
+@trainer_only
 def materials_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-        return
-
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📋 Показати матеріали":
-        materials = db_get_materials()
-        if not materials:
-            bot.send_message(user_id, "📭 Матеріалів немає.", reply_markup=materials_keyboard())
-        else:
-            msg = "🎓 Навчальні матеріали:\n\n"
-            for i, m in enumerate(materials, 1):
-                msg += f"{i}. {m['title']}\n   🔗 {m['link']}\n   📁 {m['category']}\n\n"
-            bot.send_message(user_id, msg, reply_markup=materials_keyboard())
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, materials_keyboard())
+        return
+    if text == "📋 Показати матеріали":
+        mats = db_list("materials")
+        if not mats:
+            send(uid, "📭 Матеріалів немає.", materials_keyboard())
+            return
+        msg = "🎓 Навчальні матеріали:\n\n"
+        for i, m in enumerate(mats, 1):
+            msg += f"{i}. {m['title']}\n   🔗 {m['link']}\n   📁 {m['category']}\n\n"
+        send(uid, msg, materials_keyboard())
     elif text == "➕ Додати матеріал":
-        bot.send_message(
-            user_id,
-            "Введіть матеріал у форматі:\n<b>Назва | Посилання | Категорія</b>\n\n"
-            "Приклад: Збірник задач | https://example.com | Задачники",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
-        user_states[user_id] = "add_material"
+        set_state(uid, "add_material")
+        send(uid, "Введіть матеріал у форматі:\n<b>Назва | Посилання | Категорія</b>\n\n"
+                  "Приклад: Збірник задач | https://example.com | Задачники",
+             back_keyboard(), parse_mode="HTML")
+    elif text == "🗑 Видалити матеріал":
+        start_delete(uid, "materials")
+    else:
+        send(uid, "Оберіть дію 👇", materials_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "add_material")
+
+@state_handler("add_material")
+@trainer_only
 def add_material(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=materials_keyboard())
-        user_states[user_id] = "materials_menu"
-        return
-
     try:
         parts = [p.strip() for p in text.split("|")]
         if len(parts) < 3:
             raise ValueError("Потрібно 3 поля")
         mat = {"title": parts[0], "link": parts[1], "category": parts[2],
                "date": datetime.now().strftime("%d.%m.%Y")}
-        db_add_material(mat)
-        bot.send_message(user_id, f"✅ Матеріал '{mat['title']}' додано!", reply_markup=materials_keyboard())
-        user_states[user_id] = "materials_menu"
+        if not db_insert("materials", mat):
+            raise RuntimeError("не вдалося записати в базу")
+        set_state(uid, "materials_menu")
+        send(uid, f"✅ Матеріал «{mat['title']}» додано!", materials_keyboard())
     except Exception as e:
-        bot.send_message(
-            user_id,
-            f"❌ Помилка: {e}\n\nФормат: <b>Назва | Посилання | Категорія</b>",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
+        send(uid, f"❌ Помилка: {e}\n\nФормат: <b>Назва | Посилання | Категорія</b>",
+             back_keyboard(), parse_mode="HTML")
+
 
 # ─────────────────────────────────────────────
 # ТУРНІРИ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "tournaments_menu")
+@state_handler("tournaments_menu")
+@trainer_only
 def tournaments_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-        return
-
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📋 Показати турніри":
-        tournaments = db_get_tournaments()
-        if not tournaments:
-            bot.send_message(user_id, "📭 Турнірів немає.", reply_markup=tournaments_keyboard())
-        else:
-            msg = "🏆 Турніри:\n\n"
-            for i, t in enumerate(tournaments, 1):
-                msg += (f"{i}. {t['title']}\n"
-                        f"   📅 {t['date']} | 📍 {t['place']}\n"
-                        f"   👥 Для: {t.get('for_group', 'Всі')}\n"
-                        f"   ℹ️ {t['info']}\n\n")
-            bot.send_message(user_id, msg, reply_markup=tournaments_keyboard())
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, tournaments_keyboard())
+        return
+    if text == "📋 Показати турніри":
+        ts = db_list("tournaments")
+        if not ts:
+            send(uid, "📭 Турнірів немає.", tournaments_keyboard())
+            return
+        msg = "🏆 Турніри:\n\n"
+        for i, t in enumerate(ts, 1):
+            msg += (f"{i}. {t['title']}\n   📅 {t['date']} | 📍 {t['place']}\n"
+                    f"   👥 Для: {t.get('for_group', 'Всі')}\n   ℹ️ {t['info']}\n\n")
+        send(uid, msg, tournaments_keyboard())
     elif text == "➕ Додати турнір":
-        bot.send_message(
-            user_id,
-            "Введіть турнір у форматі:\n<b>Назва | Дата | Місце | Для кого | Інфо</b>\n\n"
-            "Приклади:\nКубок міста | 15.04.2025 | ДЮСШ №3 | 1-2 розряд | Реєстрація до 10.04",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
-        user_states[user_id] = "add_tournament"
+        set_state(uid, "add_tournament")
+        send(uid, "Введіть турнір у форматі:\n<b>Назва | Дата | Місце | Для кого | Інфо</b>\n\n"
+                  "Приклад:\nКубок міста | 15.04.2026 | ДЮСШ №3 | 1-2 розряд | Реєстрація до 10.04",
+             back_keyboard(), parse_mode="HTML")
+    elif text == "🗑 Видалити турнір":
+        start_delete(uid, "tournaments")
+    else:
+        send(uid, "Оберіть дію 👇", tournaments_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "add_tournament")
+
+@state_handler("add_tournament")
+@trainer_only
 def add_tournament(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=tournaments_keyboard())
-        user_states[user_id] = "tournaments_menu"
-        return
-
     try:
         parts = [p.strip() for p in text.split("|")]
         if len(parts) < 5:
             raise ValueError("Потрібно 5 полів")
         t = {"title": parts[0], "date": parts[1], "place": parts[2],
              "for_group": parts[3], "info": parts[4]}
-        db_add_tournament(t)
-        notify_text = (f"🏆 Новий турнір!\n\n{t['title']}\n"
-                       f"📅 {t['date']}\n📍 {t['place']}\n"
-                       f"👥 Для: {t['for_group']}\nℹ️ {t['info']}")
-        sent = notify_group(bot, t["for_group"], notify_text)
-        bot.send_message(
-            user_id,
-            f"✅ Турнір додано!\n👥 Для: {t['for_group']}\n📨 Надіслано {sent} повідомлень.",
-            reply_markup=tournaments_keyboard()
-        )
-        user_states[user_id] = "tournaments_menu"
+        if not db_insert("tournaments", t):
+            raise RuntimeError("не вдалося записати в базу")
+        sent = notify_group(t["for_group"], f"🏆 Новий турнір!\n\n{t['title']}\n📅 {t['date']}\n"
+                                            f"📍 {t['place']}\n👥 Для: {t['for_group']}\nℹ️ {t['info']}")
+        set_state(uid, "tournaments_menu")
+        send(uid, f"✅ Турнір додано!\n👥 Для: {t['for_group']}\n📨 Надіслано {sent} повідомлень.",
+             tournaments_keyboard())
     except Exception as e:
-        bot.send_message(
-            user_id,
-            f"❌ Помилка: {e}\n\nФормат: <b>Назва | Дата | Місце | Для кого | Інфо</b>",
-            parse_mode="HTML",
-            reply_markup=back_keyboard()
-        )
+        send(uid, f"❌ Помилка: {e}\n\nФормат: <b>Назва | Дата | Місце | Для кого | Інфо</b>",
+             back_keyboard(), parse_mode="HTML")
+
 
 # ─────────────────────────────────────────────
-# ЧАТ З БАТЬКАМИ
+# ЧАТ З БАТЬКАМИ (розсилка, список, прив'язка)
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "chat_menu")
+@state_handler("chat_menu")
+@trainer_only
 def chat_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "👥 Список батьків":
-        if not db_connected:
-            bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=chat_keyboard())
-            return
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, chat_keyboard())
+        return
+    if text == "👥 Список батьків":
         parents = db_get_parents()
         if not parents:
-            bot.send_message(user_id, "📭 Жоден батько ще не зареєструвався.", reply_markup=chat_keyboard())
-        else:
-            msg = "👥 Зареєстровані батьки:\n\n"
-            for pid, info in parents.items():
-                msg += (f"• {info['name']}\n"
-                        f"  👤 {info.get('student','—')} | 👥 {info.get('group','—')}\n\n")
-            bot.send_message(user_id, msg, reply_markup=chat_keyboard())
+            send(uid, "📭 Жоден батько ще не зареєструвався.", chat_keyboard())
+            return
+        msg = "👥 Зареєстровані батьки:\n\n"
+        for info in parents.values():
+            msg += f"• {info['name']}\n  👤 {info.get('student') or '—'} | 👥 {info.get('group') or '—'}\n\n"
+        send(uid, msg, chat_keyboard())
     elif text == "📣 Розіслати всім батькам":
-        bot.send_message(user_id, "Введіть повідомлення для розсилки:", reply_markup=back_keyboard())
-        user_states[user_id] = "broadcast_msg"
+        set_state(uid, "broadcast_msg")
+        send(uid, "Введіть повідомлення для розсилки:", back_keyboard())
+    elif text == "🔗 Прив'язати батька до учня":
+        parents = list(db_get_parents().items())
+        if not parents or not db_get_students():
+            send(uid, "📭 Потрібен хоча б один зареєстрований батько і один учень.", chat_keyboard())
+            return
+        msg = "🔗 Оберіть батька (номер):\n\n"
+        for i, (pid, info) in enumerate(parents, 1):
+            now = f" → {info['student']}" if info.get("student") else ""
+            msg += f"{i}. {info['name']}{now}\n"
+        set_state(uid, "link_parent", {"pids": [p for p, _ in parents]})
+        send(uid, msg, kb_of(("⬅️ Скасувати",)))
+    else:
+        send(uid, "Оберіть дію 👇", chat_keyboard())
 
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "broadcast_msg")
+
+@state_handler("link_parent")
+@trainer_only
+def link_parent(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    if text in ("⬅️ Скасувати", "⬅️ Головне меню"):
+        set_state(uid, "chat_menu")
+        send(uid, "Скасовано.", chat_keyboard())
+        return
+    pids = get_tmp(uid).get("pids", [])
+    if not text.isdigit() or not (1 <= int(text) <= len(pids)):
+        send(uid, f"Введіть номер від 1 до {len(pids)} або «Скасувати».")
+        return
+    pid = pids[int(text) - 1]
+    students = db_get_students()
+    msg = "👦 Оберіть учня (номер):\n\n"
+    for i, s in enumerate(students, 1):
+        msg += f"{i}. {s['name']} ({s.get('group', '—')})\n"
+    set_state(uid, "link_student", {"pid": pid})
+    send(uid, msg, kb_of(("⬅️ Скасувати",)))
+
+
+@state_handler("link_student")
+@trainer_only
+def link_student(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    if text in ("⬅️ Скасувати", "⬅️ Головне меню"):
+        set_state(uid, "chat_menu")
+        send(uid, "Скасовано.", chat_keyboard())
+        return
+    students = db_get_students()
+    if not text.isdigit() or not (1 <= int(text) <= len(students)):
+        send(uid, f"Введіть номер від 1 до {len(students)} або «Скасувати».")
+        return
+    s = students[int(text) - 1]
+    pid = get_tmp(uid).get("pid")
+    ok = db_link_parent_to_student(pid, s["name"], s.get("group", ""), s.get("rank", ""))
+    set_state(uid, "chat_menu")
+    if not ok:
+        send(uid, "❌ Не вдалося зберегти (проблема з базою).", chat_keyboard())
+        return
+    send(uid, f"✅ Батька прив'язано до учня {s['name']} ({s.get('group', '—')}).", chat_keyboard())
+    try:
+        bot.send_message(int(pid), f"✅ Тренер прив'язав вас до дитини: {s['name']}\n"
+                                   f"👥 Група: {s.get('group', '—')}\nНатисніть /start, щоб оновити меню.")
+    except Exception as e:
+        logger.warning(f"Не вдалося повідомити батька {pid}: {e}")
+
+
+@state_handler("broadcast_msg")
+@trainer_only
 def broadcast_message(message):
-    user_id = message.from_user.id
-    text = message.text
-    
+    uid, text = message.from_user.id, message.text or ""
     if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+        go_main(uid)
         return
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=chat_keyboard())
-        user_states[user_id] = "chat_menu"
+    if not ensure_db():
+        db_down(uid, chat_keyboard())
+        set_state(uid, "chat_menu")
         return
-
     sent = failed = 0
     for pid in db_get_parents():
         try:
-            bot.send_message(chat_id=int(pid), text=f"📣 Від тренера:\n\n{text}")
+            bot.send_message(int(pid), f"📣 Від тренера:\n\n{text}")
             sent += 1
-            time.sleep(0.05)  # Захист від флуду
+            time.sleep(0.05)
         except Exception:
             failed += 1
-    
-    bot.send_message(
-        user_id,
-        f"✅ Розсилку завершено!\n📨 Надіслано: {sent}\n❌ Не вдалося: {failed}",
-        reply_markup=chat_keyboard()
-    )
-    user_states[user_id] = "chat_menu"
+    set_state(uid, "chat_menu")
+    send(uid, f"✅ Розсилку завершено!\n📨 Надіслано: {sent}\n❌ Не вдалося: {failed}", chat_keyboard())
+
 
 # ─────────────────────────────────────────────
 # ВІДВІДУВАНІСТЬ
 # ─────────────────────────────────────────────
-@bot.message_handler(func=lambda message: user_states.get(message.from_user.id) == "attendance_menu")
+@state_handler("attendance_menu")
+@trainer_only
 def attendance_menu(message):
-    user_id = message.from_user.id
-    text = message.text
-    
-    if not db_connected:
-        bot.send_message(user_id, "⚠️ База даних недоступна.", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
+    uid, text = message.from_user.id, message.text
+    if text == "⬅️ Головне меню":
+        go_main(uid)
+        return
+    if not ensure_db():
+        db_down(uid, attendance_keyboard())
         return
 
-    if text == "⬅️ Головне меню":
-        bot.send_message(user_id, "Головне меню:", reply_markup=main_keyboard())
-        user_states[user_id] = "main_menu"
-    elif text == "📝 Відмітити відвідуваність":
+    if text == "📝 Відмітити відвідуваність":
         students = db_get_students()
         if not students:
-            bot.send_message(user_id, "📭 Спочатку додайте учнів.", reply_markup=attendance_keyboard())
+            send(uid, "📭 Спочатку додайте учнів.", attendance_keyboard())
             return
-        
-        today = datetime.now().strftime("%d.%m.%Y")
-        msg = f"📝 Відвідуваність на {today}\n\nОберіть учнів:\n\n"
-        for s in students:
-            msg += f"✅ {s['name']} чи ❌\n"
-        
-        bot.send_message(user_id, msg, reply_markup=attendance_keyboard())
-        user_states[user_id] = "attendance_mark"
-    
+        groups = sorted({s.get("group", "—") for s in students})
+        msg = "📝 Оберіть групу (номер):\n\n0. Усі учні\n"
+        for i, g in enumerate(groups, 1):
+            msg += f"{i}. {g}\n"
+        set_state(uid, "attendance_group", {"groups": groups})
+        send(uid, msg, kb_of(("⬅️ Скасувати",)))
+
     elif text == "📊 Статистика відвідуваності":
         attendance = db_get_attendance()
         if not attendance:
-            bot.send_message(user_id, "📭 Даних ще немає.", reply_markup=attendance_keyboard())
+            send(uid, "📭 Даних ще немає.", attendance_keyboard())
             return
-        
         stats = {}
-        for record in attendance.values():
-            for name in record.get("present", []):
-                stats.setdefault(name, {"present": 0, "absent": 0})["present"] += 1
-            for name in record.get("absent", []):
-                stats.setdefault(name, {"present": 0, "absent": 0})["absent"] += 1
-        
+        for rec in attendance.values():
+            for n in rec.get("present", []):
+                stats.setdefault(n, {"p": 0, "a": 0})["p"] += 1
+            for n in rec.get("absent", []):
+                stats.setdefault(n, {"p": 0, "a": 0})["a"] += 1
         msg = "📊 Статистика відвідуваності:\n\n"
-        for name, data in stats.items():
-            total = data["present"] + data["absent"]
-            pct = round(data["present"] / total * 100) if total > 0 else 0
-            msg += f"👤 {name}\n   ✅ {data['present']} | ❌ {data['absent']} | 📊 {pct}%\n\n"
-        bot.send_message(user_id, msg, reply_markup=attendance_keyboard())
-    
+        for n, d in sorted(stats.items()):
+            total = d["p"] + d["a"]
+            pct = round(d["p"] / total * 100) if total else 0
+            msg += f"👤 {n}\n   ✅ {d['p']} | ❌ {d['a']} | 📊 {pct}%\n\n"
+        send(uid, msg, attendance_keyboard())
+
     elif text == "📋 Журнал за датою":
         attendance = db_get_attendance()
         if not attendance:
-            bot.send_message(user_id, "📭 Даних ще немає.", reply_markup=attendance_keyboard())
+            send(uid, "📭 Даних ще немає.", attendance_keyboard())
             return
-        
-        msg = "📋 Журнал відвідуваності:\n\n"
-        for key, record in sorted(attendance.items(), reverse=True)[:10]:
-            present = ", ".join(record.get("present", [])) or "—"
-            absent  = ", ".join(record.get("absent",  [])) or "—"
-            msg += f"📅 {record.get('date', key)}\n✅ {present}\n❌ {absent}\n\n"
-        bot.send_message(user_id, msg, reply_markup=attendance_keyboard())
+        recs = sorted(attendance.values(), key=lambda r: r.get("ts", 0), reverse=True)[:10]
+        msg = "📋 Журнал відвідуваності (останні 10):\n\n"
+        for r in recs:
+            present = ", ".join(r.get("present", [])) or "—"
+            absent = ", ".join(r.get("absent", [])) or "—"
+            grp = r.get("group") or "усі"
+            msg += f"📅 {r.get('date', r['key'])} | 👥 {grp}\n✅ {present}\n❌ {absent}\n\n"
+        send(uid, msg, attendance_keyboard())
+    else:
+        send(uid, "Оберіть дію 👇", attendance_keyboard())
+
+
+@state_handler("attendance_group")
+@trainer_only
+def attendance_group(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    if text in ("⬅️ Скасувати", "⬅️ Головне меню"):
+        set_state(uid, "attendance_menu")
+        send(uid, "Скасовано.", attendance_keyboard())
+        return
+    groups = get_tmp(uid).get("groups", [])
+    if not text.isdigit() or not (0 <= int(text) <= len(groups)):
+        send(uid, f"Введіть номер від 0 до {len(groups)} або «Скасувати».")
+        return
+    group = "" if int(text) == 0 else groups[int(text) - 1]
+    students = [s for s in db_get_students() if not group or s.get("group") == group]
+    names = [s["name"] for s in students]
+    if not names:
+        set_state(uid, "attendance_menu")
+        send(uid, "У цій групі немає учнів.", attendance_keyboard())
+        return
+    msg = f"📝 Відвідуваність на {datetime.now().strftime('%d.%m.%Y')}"
+    msg += f" ({group})\n\n" if group else "\n\n"
+    for i, n in enumerate(names, 1):
+        msg += f"{i}. {n}\n"
+    msg += ("\nВведіть <b>номери ВІДСУТНІХ</b> через кому (наприклад: 2, 5).\n"
+            "Якщо всі присутні — введіть 0.")
+    set_state(uid, "attendance_mark", {"group": group, "names": names})
+    send(uid, msg, kb_of(("⬅️ Скасувати",)), parse_mode="HTML")
+
+
+@state_handler("attendance_mark")
+@trainer_only
+def attendance_mark(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    if text in ("⬅️ Скасувати", "⬅️ Головне меню"):
+        set_state(uid, "attendance_menu")
+        send(uid, "Скасовано.", attendance_keyboard())
+        return
+    tmp = get_tmp(uid)
+    names, group = tmp.get("names", []), tmp.get("group", "")
+    try:
+        nums = {int(x) for x in text.replace(";", ",").replace(" ", ",").split(",") if x.strip() != ""}
+    except ValueError:
+        send(uid, "Введіть лише номери через кому (наприклад: 2, 5) або 0, якщо всі присутні.")
+        return
+    nums.discard(0)
+    if any(n < 1 or n > len(names) for n in nums):
+        send(uid, f"Номери мають бути від 1 до {len(names)}.")
+        return
+    absent = [names[n - 1] for n in sorted(nums)]
+    present = [n for n in names if n not in absent]
+    today = datetime.now().strftime("%d.%m.%Y")
+    ok = db_save_attendance(f"{today}|{group or 'all'}", {
+        "date": today, "group": group, "present": present, "absent": absent, "ts": time.time()})
+    set_state(uid, "attendance_menu")
+    if not ok:
+        send(uid, "❌ Не вдалося зберегти (проблема з базою). Спробуйте ще раз.", attendance_keyboard())
+        return
+    send(uid, f"✅ Збережено за {today}\n✔️ Присутні: {len(present)}\n"
+              f"❌ Відсутні: {len(absent)}" + (f" ({', '.join(absent)})" if absent else ""),
+         attendance_keyboard())
+
 
 # ─────────────────────────────────────────────
-# ГОЛОВНА ФУНКЦІЯ ЗАПУСКУ (ВИПРАВЛЕНА ДЛЯ RENDER)
+# ЗАГАЛЬНИЙ РОУТЕР (останній обробник)
+# ─────────────────────────────────────────────
+@bot.message_handler(func=lambda m: True)
+def router(message):
+    uid = message.from_user.id
+    try:
+        state = get_state(uid)
+        handler = STATE_HANDLERS.get(state)
+        if handler is None:
+            start(message)  # невідомий/втрачений стан → відновлюємо за роллю
+            return
+        handler(message)
+    except Exception as e:
+        logger.exception(f"Помилка обробки повідомлення від {uid}: {e}")
+        try:
+            bot.send_message(uid, "⚠️ Щось пішло не так. Натисніть /start, щоб повернутись у меню.")
+        except Exception:
+            pass
+
+
+# ─────────────────────────────────────────────
+# ЗАПУСК
 # ─────────────────────────────────────────────
 def main():
-    logger.info("♟️ Запуск Chess Trainer Bot на Render...")
-    
-    # 1. СПОЧАТКУ ЗАПУСКАЄМО HEALTH SERVER (Render цього чекає)
+    logger.info("♟️ Запуск Chess Trainer Bot v5.6")
+
+    # 1. Health-сервер першим — Render чекає відкритий порт
     try:
-        port = int(os.environ.get("PORT", 10000))
-        server = HTTPServer(("0.0.0.0", port), HealthHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        logger.info(f"✅ Health Server запущено на порту {port}")
-        time.sleep(2)  # Даємо час Render'у побачити, що порт відкрито
+        start_health_server()
+        time.sleep(1)
     except Exception as e:
-        logger.error(f"❌ Помилка запуску Health Server: {e}")
-    
-    # 2. ПІДКЛЮЧАЄМОСЯ ДО MONGODB (не блокує запуск)
-    try:
-        init_mongo()
-    except Exception as e:
-        logger.error(f"❌ Помилка підключення до MongoDB: {e}")
-        logger.warning("⚠️ Бот продовжить роботу, але функції БД будуть недоступні")
-    
-    # 3. ПЕРЕВІРЯЄМО ТОКЕН
+        logger.error(f"❌ Health server: {e}")
+
+    # 2. MongoDB — не блокує старт; далі підхопить watchdog
+    init_mongo()
+    threading.Thread(target=db_watchdog_loop, daemon=True).start()
+    threading.Thread(target=self_ping_loop, daemon=True).start()
+
+    # 3. Токен
     if not BOT_TOKEN:
-        logger.error("❌ BOT_TOKEN не знайдено! Бот не може працювати.")
-        return
-    
+        logger.error("❌ BOT_TOKEN не задано. Бот не може працювати (health-сервер лишається).")
+        while True:
+            time.sleep(3600)
+
     logger.info(f"✅ Тренер ID: {TRAINER_ID}")
-    logger.info("♟️ Chess Trainer Bot v5.5 RENDER READY запущено!")
-    
-    # 4. ЗАПУСКАЄМО БОТА З АВТОПЕРЕЗАПУСКОМ
+
+    # 4. Знімаємо вебхук, якщо раптом був
+    try:
+        bot.remove_webhook()
+    except Exception as e:
+        logger.warning(f"remove_webhook: {e}")
+
+    # 5. Polling з автоперезапуском
     while True:
         try:
             logger.info("🔄 Запуск polling...")
             bot.polling(none_stop=True, interval=0.5, timeout=30)
         except Exception as e:
-            logger.error(f"❌ Помилка polling: {e}")
+            msg = str(e)
+            if "409" in msg:
+                logger.error("❌ 409 Conflict: десь запущена ще одна копія бота (старий деплой / локальний запуск). "
+                             "Вимкніть дублікат.")
+            else:
+                logger.error(f"❌ Помилка polling: {e}")
             logger.info("⏳ Перезапуск через 10 секунд...")
             time.sleep(10)
 
