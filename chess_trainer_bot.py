@@ -1,6 +1,9 @@
 """
-♟️ Chess Trainer Bot v5.6 — RENDER, самовідновлення
-Що нового відносно v5.5:
+♟️ Chess Trainer Bot v5.7 — RENDER, самовідновлення + імпорт учнів із таблиці
+Нове у v5.7:
+  • «📥 Імпорт з файлу» (Список учнів): Excel .xlsx / CSV → учні додаються пачкою
+  • телефони приводяться до формату +380XXXXXXXXX (вхід учня працює з будь-яким записом номера)
+Що нового у v5.6 відносно v5.5:
   • стани користувачів зберігаються в MongoDB (перезапуск більше не "вбиває" меню)
   • автоперепідключення до MongoDB (watchdog кожні 60 с)
   • самопінг Render (RENDER_EXTERNAL_URL), щоб сервіс не засинав
@@ -11,8 +14,11 @@
 Змінні середовища: BOT_TOKEN, TRAINER_ID, MONGODB_URI (PORT і RENDER_EXTERNAL_URL Render задає сам)
 """
 
+import csv
+import io
 import logging
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -135,10 +141,121 @@ def db_find_student_by_phone(phone: str):
     if not ensure_db():
         return None
     try:
-        return mdb["students"].find_one({"student_phone": phone}, {"_id": 0})
+        variants = list({phone.strip(), normalize_phone(phone)} - {""})
+        return mdb["students"].find_one({"student_phone": {"$in": variants}}, {"_id": 0})
     except Exception as e:
         _mark_db_failed(e, "find student")
         return None
+
+
+def db_insert_many(name: str, docs: list) -> bool:
+    if not docs:
+        return True
+    if not ensure_db():
+        return False
+    try:
+        mdb[name].insert_many([deepcopy(d) for d in docs])
+        return True
+    except Exception as e:
+        _mark_db_failed(e, f"insert_many {name}")
+        return False
+
+
+def normalize_phone(raw) -> str:
+    """Приводить номер до +380XXXXXXXXX. Якщо розпізнати не вдалося — повертає як є."""
+    if raw is None:
+        return ""
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
+    s = str(raw).strip()
+    if not s:
+        return ""
+    s = re.split(r"[;,/\n]", s)[0]
+    digits = re.sub(r"\D", "", s)
+    if not digits:
+        return ""
+    if len(digits) == 12 and digits.startswith("380"):
+        return "+" + digits
+    if len(digits) == 10 and digits.startswith("0"):
+        return "+38" + digits
+    if len(digits) == 9:
+        return "+380" + digits
+    return "+" + digits if s.startswith("+") else s
+
+
+def _table_rows_from_file(filename: str, data: bytes) -> list:
+    fn = (filename or "").lower()
+    if fn.endswith((".xlsx", ".xlsm")):
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            raise ValueError("На сервері немає openpyxl. Збережіть таблицю як CSV "
+                             "(Файл → Зберегти як → CSV) і надішліть її.")
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        rows = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+        wb.close()
+        return rows
+    if fn.endswith((".csv", ".tsv", ".txt")):
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("cp1251", errors="replace")
+        first = text.splitlines()[0] if text.strip() else ""
+        delim = max(";,\t|", key=lambda d: first.count(d))
+        if first.count(delim) == 0:
+            delim = ";"
+        return [row for row in csv.reader(io.StringIO(text), delimiter=delim)]
+    raise ValueError("Підтримуються лише файли .xlsx та .csv")
+
+
+def _map_header(h):
+    s = str(h or "").lower()
+    if any(k in s for k in ("бать", "parent", "мама", "тато", "опікун")):
+        return "parent_phone"
+    if any(k in s for k in ("тел", "phone", "номер", "моб")):
+        return "student_phone"
+    if any(k in s for k in ("розряд", "rank", "звання")):
+        return "rank"
+    if any(k in s for k in ("груп", "group")):
+        return "group"
+    if any(k in s for k in ("піб", "пiб", "ім", "учн", "name", "прізв", "фіо", "фио", "дитин")):
+        return "name"
+    return None
+
+
+def parse_students_table(filename: str, data: bytes):
+    """Повертає (учні, кількість_порожніх_рядків, чи_розпізнано_заголовки)."""
+    rows = _table_rows_from_file(filename, data)
+    rows = [r for r in rows if any(c is not None and str(c).strip() for c in r)]
+    if not rows:
+        raise ValueError("Файл порожній")
+    mapping = {}
+    for i, h in enumerate(rows[0]):
+        key = _map_header(h)
+        if key and key not in mapping.values():
+            mapping[i] = key
+    has_header = "name" in mapping.values()
+    if has_header:
+        body = rows[1:]
+    else:
+        mapping = {0: "name", 1: "rank", 2: "group", 3: "parent_phone", 4: "student_phone"}
+        body = rows
+    if len(body) > 1000:
+        raise ValueError("У файлі понад 1000 рядків — розбийте його на кілька.")
+    students, empty = [], 0
+    today = datetime.now().strftime("%d.%m.%Y")
+    for r in body:
+        rec = {"name": "", "rank": "", "group": "", "parent_phone": "", "student_phone": ""}
+        for i, key in mapping.items():
+            if i < len(r) and r[i] is not None:
+                rec[key] = normalize_phone(r[i]) if key.endswith("_phone") else str(r[i]).strip()
+        rec["name"] = " ".join(rec["name"].split())
+        if not rec["name"]:
+            empty += 1
+            continue
+        rec["added"] = today
+        students.append(rec)
+    return students, empty, has_header
 
 
 def db_get_parents() -> dict:
@@ -276,7 +393,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
             html = (
-                "<html><body><h1>♟️ Chess Trainer Bot v5.6</h1>"
+                "<html><body><h1>♟️ Chess Trainer Bot v5.7</h1>"
                 "<p>Status: <b style='color:green'>ALIVE</b></p>"
                 f"<p>DB: {'✅ Connected' if db_connected else '❌ Disconnected'}</p>"
                 f"<p>Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>"
@@ -414,7 +531,7 @@ def back_keyboard():
 
 
 def students_keyboard():
-    return kb_of(("➕ Додати учня", "🗑 Видалити учня"), ("📄 Показати всіх", "⬅️ Головне меню"))
+    return kb_of(("➕ Додати учня", "🗑 Видалити учня"), ("📄 Показати всіх", "⬅️ Головне меню"), ("📥 Імпорт з файлу",))
 
 
 def schedule_keyboard():
@@ -834,6 +951,10 @@ def students_menu(message):
              back_keyboard(), parse_mode="HTML")
     elif text == "🗑 Видалити учня":
         start_delete(uid, "students")
+    elif text == "📥 Імпорт з файлу":
+        set_state(uid, "import_file")
+        send(uid, "📥 Надішліть мені файл <b>.xlsx</b> або <b>.csv</b> зі списком учнів (у Google Таблицях: Файл → Завантажити → Excel або CSV).\n\nПерший рядок — заголовки, наприклад:\n<b>ПІБ | Розряд | Група | Тел. батьків | Тел. учня</b>\nПорядок стовпців довільний. Учні з однаковим ПІБ, які вже є в базі, пропускаються.",
+             kb_of(("⬅️ Скасувати",)), parse_mode="HTML")
     else:
         send(uid, "Оберіть дію 👇", students_keyboard())
 
@@ -854,8 +975,8 @@ def add_student(message):
         if len(parts) < 4:
             raise ValueError(f"Потрібно мінімум 4 поля через |, отримано {len(parts)}")
         student = {
-            "name": parts[0], "rank": parts[1], "group": parts[2], "parent_phone": parts[3],
-            "student_phone": parts[4] if len(parts) > 4 else "",
+            "name": parts[0], "rank": parts[1], "group": parts[2], "parent_phone": normalize_phone(parts[3]),
+            "student_phone": normalize_phone(parts[4]) if len(parts) > 4 else "",
             "added": datetime.now().strftime("%d.%m.%Y"),
         }
         if not db_insert("students", student):
@@ -868,6 +989,74 @@ def add_student(message):
     except Exception as e:
         send(uid, f"❌ Помилка: {e}\n\nФормат:\n<b>Ім'я | Розряд | Група | Тел.батьків | Тел.учня</b>",
              back_keyboard(), parse_mode="HTML")
+
+
+# ─────────────────────────────────────────────
+# ІМПОРТ УЧНІВ З ФАЙЛУ (.xlsx / .csv)
+# ─────────────────────────────────────────────
+@state_handler("import_file")
+@trainer_only
+def import_file_prompt(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    if text in ("⬅️ Скасувати", "⬅️ Головне меню"):
+        set_state(uid, "students_menu")
+        send(uid, "Скасовано.", students_keyboard())
+        return
+    send(uid, "Надішліть файл .xlsx або .csv (саме як документ) або натисніть «Скасувати».",
+         kb_of(("⬅️ Скасувати",)))
+
+
+@bot.message_handler(content_types=["document"])
+def on_document(message):
+    uid = message.from_user.id
+    try:
+        if not is_trainer(uid) or get_state(uid) != "import_file":
+            return
+        doc = message.document
+        if doc.file_size and doc.file_size > 5 * 1024 * 1024:
+            send(uid, "❌ Файл завеликий (максимум 5 МБ).")
+            return
+        if not ensure_db():
+            db_down(uid)
+            return
+        data = bot.download_file(bot.get_file(doc.file_id).file_path)
+        try:
+            parsed, empty, has_header = parse_students_table(doc.file_name, data)
+        except ValueError as e:
+            send(uid, f"❌ {e}")
+            return
+
+        existing = {" ".join(x.get("name", "").lower().split()) for x in db_get_students()}
+        to_add, dups = [], []
+        for st in parsed:
+            key = " ".join(st["name"].lower().split())
+            if key in existing:
+                dups.append(st["name"])
+                continue
+            existing.add(key)
+            to_add.append(st)
+        if not db_insert_many("students", to_add):
+            send(uid, "❌ Не вдалося записати в базу. Спробуйте ще раз за хвилину.")
+            return
+
+        no_phone = [st["name"] for st in to_add if not st["student_phone"]]
+        msg = f"✅ Імпорт завершено!\n\n➕ Додано учнів: {len(to_add)}\n"
+        if dups:
+            msg += f"⏭ Пропущено дублікатів: {len(dups)}\n"
+        if empty:
+            msg += f"⚠️ Рядків без ПІБ: {empty}\n"
+        if no_phone:
+            msg += (f"📵 Без телефону учня: {len(no_phone)} (вони не зможуть увійти за номером)\n")
+        if not has_header:
+            msg += "\nℹ️ Заголовки не розпізнано — прочитано за порядком: ПІБ | Розряд | Група | Тел. батьків | Тел. учня"
+        set_state(uid, "students_menu")
+        send(uid, msg, students_keyboard())
+    except Exception as e:
+        logger.exception(f"Помилка імпорту від {uid}: {e}")
+        try:
+            send(uid, f"❌ Не вдалося прочитати файл: {e}")
+        except Exception:
+            pass
 
 
 # ─────────────────────────────────────────────
@@ -1411,7 +1600,7 @@ def router(message):
 # ЗАПУСК
 # ─────────────────────────────────────────────
 def main():
-    logger.info("♟️ Запуск Chess Trainer Bot v5.6")
+    logger.info("♟️ Запуск Chess Trainer Bot v5.7")
 
     # 1. Health-сервер першим — Render чекає відкритий порт
     try:
