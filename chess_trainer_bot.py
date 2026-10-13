@@ -1,6 +1,10 @@
 """
-♟️ Chess Trainer Bot v5.7 — RENDER, самовідновлення + імпорт учнів із таблиці
-Нове у v5.7:
+♟️ Chess Trainer Bot v5.8 — RENDER, самовідновлення + імпорт учнів + книжкові ДЗ
+Нове у v5.8:
+  • «📚 Домашні завдання → 📖 Книжкові ДЗ»: сторінки з книг автоматично надсилаються в окремі групи
+    за рівнями (4/3/2/1 розряд) за розкладом; книги завантажуються ZIP-архівом зі сторінками
+  • у групах бот мовчить, відповідає лише на /hw_bind <рівень> від тренера
+Було у v5.7:
   • «📥 Імпорт з файлу» (Список учнів): Excel .xlsx / CSV → учні додаються пачкою
   • телефони приводяться до формату +380XXXXXXXXX (вхід учня працює з будь-яким записом номера)
 Що нового у v5.6 відносно v5.5:
@@ -11,7 +15,7 @@
   • робоча відмітка відвідуваності (по групах)
   • робоче "🔗 Прив'язати батька до учня"
   • довгі списки діляться на кілька повідомлень (ліміт Telegram 4096)
-Змінні середовища: BOT_TOKEN, TRAINER_ID, MONGODB_URI (PORT і RENDER_EXTERNAL_URL Render задає сам)
+Змінні середовища: BOT_TOKEN, TRAINER_ID, MONGODB_URI, HW_UPLOAD_KEY (ключ для завантаження книг із сайту; PORT і RENDER_EXTERNAL_URL Render задає сам)
 """
 
 import csv
@@ -24,7 +28,9 @@ import time
 import urllib.request
 from copy import deepcopy
 from datetime import datetime
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
+import hmac
+import json
 
 import telebot
 from pymongo import MongoClient
@@ -210,6 +216,8 @@ def _table_rows_from_file(filename: str, data: bytes) -> list:
 
 def _map_header(h):
     s = str(h or "").lower()
+    if any(k in s for k in ("telegram", "телеграм", "tg", "chat id", "chat_id")) or s.strip() in ("id", "ід"):
+        return "tg_id"
     if any(k in s for k in ("бать", "parent", "мама", "тато", "опікун")):
         return "parent_phone"
     if any(k in s for k in ("тел", "phone", "номер", "моб")):
@@ -245,10 +253,16 @@ def parse_students_table(filename: str, data: bytes):
     students, empty = [], 0
     today = datetime.now().strftime("%d.%m.%Y")
     for r in body:
-        rec = {"name": "", "rank": "", "group": "", "parent_phone": "", "student_phone": ""}
+        rec = {"name": "", "rank": "", "group": "", "parent_phone": "", "student_phone": "", "tg_id": ""}
         for i, key in mapping.items():
             if i < len(r) and r[i] is not None:
-                rec[key] = normalize_phone(r[i]) if key.endswith("_phone") else str(r[i]).strip()
+                if key == "tg_id":
+                    v = str(r[i]).strip()
+                    if v.endswith(".0"):
+                        v = v[:-2]
+                    rec[key] = v if v.isdigit() else ""
+                else:
+                    rec[key] = normalize_phone(r[i]) if key.endswith("_phone") else str(r[i]).strip()
         rec["name"] = " ".join(rec["name"].split())
         if not rec["name"]:
             empty += 1
@@ -386,14 +400,105 @@ def set_state(uid: int, state, tmp: dict = None):
 # ─────────────────────────────────────────────
 # HEALTH SERVER + САМОПІНГ + WATCHDOG
 # ─────────────────────────────────────────────
+HW_API_MAX = 9 * 1024 * 1024
+
+
 class HealthHandler(BaseHTTPRequestHandler):
+    # ── API для сторінки «Підготовка книги»: завантаження книг прямо в бота ──
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "X-HW-Key, Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+    def _json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _hw_api(self, method):
+        from urllib.parse import urlparse, parse_qs
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > HW_API_MAX:
+            self._json(413, {"error": "Файл завеликий (макс. 9 МБ на сторінку)"})
+            return
+        body = self.rfile.read(length) if length else b""
+        secret = os.environ.get("HW_UPLOAD_KEY", "")
+        if not secret:
+            self._json(503, {"error": "На сервері не задано змінну HW_UPLOAD_KEY"})
+            return
+        if not hmac.compare_digest(self.headers.get("X-HW-Key", ""), secret):
+            self._json(401, {"error": "Невірний ключ"})
+            return
+        if not ensure_db():
+            self._json(503, {"error": "База даних тимчасово недоступна"})
+            return
+        path = u.path
+        try:
+            if method == "GET" and path == "/hw/status":
+                self._json(200, {"ok": True, "levels": [
+                    {"key": d["key"], "title": d["title"], "total": d.get("total", 0), "next": d.get("next", 1),
+                     "active": bool(d.get("active"))} for d in hw_levels()]})
+                return
+            key = q.get("level", "")
+            if key not in dict(HW_DEFAULT_LEVELS):
+                self._json(400, {"error": "Невідомий рівень"})
+                return
+            hw_levels()
+            if method == "POST" and path == "/hw/clear":
+                mdb["hw_pages"].delete_many({"level": key})
+                hw_update(key, total=0, next=1, active=False, last_sent="")
+                self._json(200, {"ok": True})
+            elif method == "POST" and path == "/hw/page":
+                page = int(q.get("page", "0"))
+                if not 1 <= page <= 3000:
+                    self._json(400, {"error": "Номер сторінки 1–3000"})
+                    return
+                if not (body[:3] == b"\xff\xd8\xff" or body[:8] == b"\x89PNG\r\n\x1a\n" or body[8:12] == b"WEBP"):
+                    self._json(400, {"error": "Це не картинка"})
+                    return
+                hw_store_pages(key, [(page, body)])
+                self._json(200, {"ok": True, "page": page})
+            elif method == "POST" and path == "/hw/done":
+                total = hw_total_pages(key)
+                hw_update(key, total=total)
+                d = hw_level(key)
+                hw_alert(f"📥 {d['title']}: книгу завантажено через сайт. Сторінок у книзі: {total}.\n"
+                         f"Далі: перевірте «🧪 Надіслати мені» і ввімкніть розсилку.")
+                self._json(200, {"ok": True, "total": total})
+            else:
+                self._json(404, {"error": "Невідомий маршрут"})
+        except Exception as e:
+            logger.error(f"hw api {path}: {e}")
+            self._json(500, {"error": str(e)[:200]})
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path.startswith("/hw/"):
+            self._hw_api("POST")
+        else:
+            self._json(404, {"error": "not found"})
+
     def do_GET(self):
+        if self.path.startswith("/hw/"):
+            self._hw_api("GET")
+            return
         try:
             self.send_response(200)
             self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
             html = (
-                "<html><body><h1>♟️ Chess Trainer Bot v5.7</h1>"
+                "<html><body><h1>♟️ Chess Trainer Bot v5.8</h1>"
                 "<p>Status: <b style='color:green'>ALIVE</b></p>"
                 f"<p>DB: {'✅ Connected' if db_connected else '❌ Disconnected'}</p>"
                 f"<p>Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>"
@@ -413,7 +518,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_health_server():
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     logger.info(f"✅ Health server на порту {port}")
 
@@ -539,7 +644,8 @@ def schedule_keyboard():
 
 
 def homework_keyboard():
-    return kb_of(("➕ Задати домашнє", "📋 Показати завдання"), ("🗑 Видалити завдання", "⬅️ Головне меню"))
+    return kb_of(("➕ Задати домашнє", "📋 Показати завдання"), ("🗑 Видалити завдання", "📖 Книжкові ДЗ"),
+                 ("⬅️ Головне меню",))
 
 
 def news_keyboard():
@@ -606,6 +712,8 @@ def db_down(uid, kb=None):
 # ─────────────────────────────────────────────
 @bot.message_handler(commands=["start", "menu"])
 def start(message):
+    if message.chat.type != "private":
+        return  # у групах бот мовчить, крім /hw_bind
     uid = message.from_user.id
     user = message.from_user
 
@@ -1010,7 +1118,13 @@ def import_file_prompt(message):
 def on_document(message):
     uid = message.from_user.id
     try:
-        if not is_trainer(uid) or get_state(uid) != "import_file":
+        if message.chat.type != "private" or not is_trainer(uid):
+            return
+        st = get_state(uid)
+        if st == "hw_upload":
+            hw_receive_zip(message)
+            return
+        if st != "import_file":
             return
         doc = message.document
         if doc.file_size and doc.file_size > 5 * 1024 * 1024:
@@ -1039,8 +1153,15 @@ def on_document(message):
             send(uid, "❌ Не вдалося записати в базу. Спробуйте ще раз за хвилину.")
             return
 
-        no_phone = [st["name"] for st in to_add if not st["student_phone"]]
+        linked = 0
+        for st_ in to_add:
+            if st_.get("tg_id"):
+                db_upsert_student_user(st_["tg_id"], st_["name"], st_["name"], st_.get("group", ""), st_.get("rank", ""))
+                linked += 1
+        no_phone = [st["name"] for st in to_add if not st["student_phone"] and not st.get("tg_id")]
         msg = f"✅ Імпорт завершено!\n\n➕ Додано учнів: {len(to_add)}\n"
+        if linked:
+            msg += f"🔗 Одразу підключено за Telegram ID: {linked}\n"
         if dups:
             msg += f"⏭ Пропущено дублікатів: {len(dups)}\n"
         if empty:
@@ -1144,6 +1265,9 @@ def homework_menu(message):
              back_keyboard(), parse_mode="HTML")
     elif text == "🗑 Видалити завдання":
         start_delete(uid, "homework")
+    elif text == "📖 Книжкові ДЗ":
+        set_state(uid, "hw_menu")
+        send(uid, "📖 Автоматична розсилка сторінок із книг.\nОберіть рівень 👇", hw_menu_keyboard())
     else:
         send(uid, "Оберіть дію 👇", homework_keyboard())
 
@@ -1576,10 +1700,659 @@ def attendance_mark(message):
 
 
 # ─────────────────────────────────────────────
+# КНИЖКОВІ ДЗ: сторінки з книг → групи за рівнями за розкладом
+# ─────────────────────────────────────────────
+HW_DEFAULT_LEVELS = [("4", "4 розряд"), ("3", "3 розряд"), ("2", "2 розряд"), ("1", "1 розряд")]
+HW_WINDOW_SEC = 6 * 3600          # наздоганяємо пропущену розсилку лише 6 годин
+HW_MAX_ZIP = 20 * 1024 * 1024     # ліміт Telegram на завантаження файлу ботом
+
+B_SEND, B_TEST = "▶️ Надіслати зараз", "🧪 Надіслати мені"
+B_SKIP, B_PREV = "⏭ Пропустити сторінку", "↩️ Сторінка назад"
+B_SETP, B_UP = "📍 Вказати сторінку", "📤 Завантажити книгу"
+B_TOGGLE, B_TIME = "⏯ Пауза / Пуск", "🕒 Дні й час"
+B_FMT, B_BIND = "🖼 Фото / файл", "👥 Прив'язка групи"
+B_CHATID, B_CLEAR = "🔢 Ввести ID чату", "🗑 Очистити книгу"
+B_LEVELS, B_DONE = "⬅️ До рівнів", "✅ Готово"
+B_MODE, B_PARENTS, B_WHO = "📨 Кому надсилати", "👨‍👩‍👦 Батькам теж", "👤 Хто підключений"
+
+
+def now_local() -> datetime:
+    """Київський час (Render працює в UTC). Є запасний розрахунок літнього часу."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None)
+    except Exception:
+        from datetime import timedelta, timezone
+        u = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        def last_sunday(y, m):
+            d = datetime(y, m, 31, 1)
+            while d.weekday() != 6:
+                d -= timedelta(days=1)
+            return d
+        summer = last_sunday(u.year, 3) <= u < last_sunday(u.year, 10)
+        return u + timedelta(hours=3 if summer else 2)
+
+
+def hw_new_level(key: str, title: str) -> dict:
+    return {"key": key, "title": title, "tag": f"#{key}розряд", "chat_id": None, "total": 0, "next": 1,
+            "days": [0, 2, 4], "time": "17:00", "active": False, "as_doc": False, "last_sent": "", "err_day": "",
+            "mode": "group", "to_parents": False}
+
+
+def hw_levels() -> list:
+    if not ensure_db():
+        return []
+    try:
+        docs = {d["key"]: d for d in mdb["hw_levels"].find({}, {"_id": 0})}
+        out = []
+        for key, title in HW_DEFAULT_LEVELS:
+            d = docs.get(key)
+            if not d:
+                d = hw_new_level(key, title)
+                mdb["hw_levels"].insert_one(deepcopy(d))
+            out.append(d)
+        return out
+    except Exception as e:
+        _mark_db_failed(e, "hw_levels")
+        return []
+
+
+def hw_level(key: str):
+    for d in hw_levels():
+        if d["key"] == key:
+            return d
+    return None
+
+
+def hw_update(key: str, **fields) -> bool:
+    if not ensure_db():
+        return False
+    try:
+        mdb["hw_levels"].update_one({"key": key}, {"$set": fields})
+        return True
+    except Exception as e:
+        _mark_db_failed(e, "hw_update")
+        return False
+
+
+def hw_total_pages(key: str) -> int:
+    try:
+        top = mdb["hw_pages"].find_one({"level": key}, {"page": 1, "_id": 0}, sort=[("page", -1)])
+        return int(top["page"]) if top else 0
+    except Exception as e:
+        _mark_db_failed(e, "hw_total")
+        return 0
+
+
+def hw_days_text(days) -> str:
+    return ", ".join(DAYS[i] for i in sorted(days)) if days else "—"
+
+
+def hw_status_text(d: dict) -> str:
+    ready = hw_cfg_ready(d) and d.get("total", 0) > 0
+    if d.get("active") and ready:
+        state = "🟢 розсилка увімкнена"
+    elif d.get("active"):
+        state = "🟡 увімкнена, але немає отримувачів або книги"
+    else:
+        state = "⏸ на паузі"
+    nxt = d.get("next", 1)
+    left = max(d.get("total", 0) - nxt + 1, 0)
+    return (f"📖 {d['title']}\n"
+            f"📚 Сторінок у книзі: {d.get('total', 0)}\n"
+            f"➡️ Наступна сторінка: {nxt} (залишилось {left})\n"
+            f"📨 Кому: {HW_MODES.get(d.get('mode', 'group'))}"
+            f"{' (+ батькам)' if d.get('to_parents') and d.get('mode', 'group') != 'group' else ''}\n"
+            f"👥 Група: {'прив’язана ✅' if d.get('chat_id') else 'не прив’язана ❌'}\n"
+            f"👤 Підключено учнів: {len(hw_recipients({**d, 'to_parents': False}))}\n"
+            f"🗓 {hw_days_text(d.get('days', []))} о {d.get('time', '17:00')}\n"
+            f"🖼 Формат: {'файл (без стиснення)' if d.get('as_doc') else 'фото'}\n"
+            f"{state}")
+
+
+def hw_caption(d: dict, page: int) -> str:
+    return (f"♟️ Домашнє завдання — {d['title']}\n"
+            f"📖 Сторінка {page} з {d.get('total', 0)}\n"
+            f"🎯 Знайди хід\n"
+            f"{d.get('tag', '')} #шахиДЗ")
+
+
+
+HW_MODES = {"group": "👥 у групу", "personal": "👤 кожному особисто", "both": "👥+👤 і в групу, і особисто"}
+
+
+def hw_level_of(rank: str):
+    """'3 розряд', '3', 'ІІІ' → '3'. Повертає ключ рівня або None."""
+    s = str(rank or "").strip().lower()
+    m = re.search(r"(?<!\d)([1-4])(?!\d)", s)
+    if m:
+        return m.group(1)
+    roman = {"iv": "4", "іv": "4", "iii": "3", "ііі": "3", "ii": "2", "іі": "2"}
+    for k, v in roman.items():
+        if re.search(rf"(?<![a-zа-яіїє]){k}(?![a-zа-яіїє])", s):
+            return v
+    return None
+
+
+def _norm_name(s: str) -> str:
+    return " ".join(str(s or "").lower().split())
+
+
+def hw_recipients(d: dict) -> dict:
+    """uid → підпис (ім'я учня) для особистої розсилки рівня."""
+    out = {}
+    key = d["key"]
+    try:
+        for uid_, info in db_get_student_users().items():
+            if hw_level_of(info.get("rank")) == key:
+                out[uid_] = info.get("student_name") or info.get("name") or uid_
+        if d.get("to_parents"):
+            for pid, info in db_get_parents().items():
+                if info.get("student") and hw_level_of(info.get("rank")) == key and pid not in out:
+                    out[pid] = f"батьки: {info['student']}"
+    except Exception as e:
+        logger.error(f"hw_recipients: {e}")
+    return out
+
+
+def hw_roster(d: dict):
+    """(підключені імена, не підключені імена, учні без розпізнаного розряду) для рівня."""
+    key = d["key"]
+    users = {_norm_name(i.get("student_name")) for i in db_get_student_users().values()}
+    ok, miss, unk = [], [], 0
+    for s in db_get_students():
+        lvl = hw_level_of(s.get("rank"))
+        if lvl is None:
+            unk += 1
+        elif lvl == key:
+            (ok if _norm_name(s["name"]) in users else miss).append(s["name"])
+    return ok, miss, unk
+
+
+def hw_cfg_ready(d: dict) -> bool:
+    mode = d.get("mode", "group")
+    if mode == "group":
+        return bool(d.get("chat_id"))
+    return bool(d.get("chat_id")) or bool(hw_recipients(d))
+
+def hw_alert(text: str):
+    if TRAINER_ID:
+        try:
+            bot.send_message(TRAINER_ID, text)
+        except Exception as e:
+            logger.error(f"hw_alert: {e}")
+
+
+def hw_send_page(d: dict, page: int, chat_id) -> bool:
+    doc = mdb["hw_pages"].find_one({"level": d["key"], "page": page})
+    if not doc:
+        return False
+    data = bytes(doc["data"])
+    cap = hw_caption(d, page)
+    if d.get("as_doc"):
+        f = io.BytesIO(data)
+        f.name = f"{d['key']}_page_{page:03d}.jpg"
+        bot.send_document(chat_id, f, caption=cap)
+    else:
+        bot.send_photo(chat_id, io.BytesIO(data), caption=cap)
+    return True
+
+
+def hw_resolve_page(key: str, page: int):
+    """Номер наявної сторінки: сама page або найближча наступна. None, якщо далі нічого немає."""
+    if mdb["hw_pages"].find_one({"level": key, "page": page}, {"_id": 1}):
+        return page
+    nxt = mdb["hw_pages"].find_one({"level": key, "page": {"$gt": page}}, {"page": 1, "_id": 0}, sort=[("page", 1)])
+    return int(nxt["page"]) if nxt else None
+
+
+def hw_send_next(d: dict, now: datetime = None) -> str:
+    """Надсилає наступну сторінку отримувачам рівня. Повертає 'ok' | 'finished' | 'error'."""
+    now = now or now_local()
+    key, page, total = d["key"], int(d.get("next", 1)), int(d.get("total", 0))
+    if page > total:
+        hw_update(key, active=False)
+        hw_alert(f"📕 {d['title']}: книгу закінчено, розсилку вимкнено. Завантажте нову книгу.")
+        return "finished"
+    today = now.strftime("%Y-%m-%d")
+    mode = d.get("mode", "group")
+    try:
+        real = hw_resolve_page(key, page)
+        if real is None:
+            hw_update(key, active=False)
+            hw_alert(f"📕 {d['title']}: далі сторінок немає, розсилку вимкнено.")
+            return "finished"
+        page = real
+        targets = []          # (chat_id, підпис, чи_група)
+        if mode in ("group", "both") and d.get("chat_id"):
+            targets.append((d["chat_id"], "група", True))
+        if mode in ("personal", "both"):
+            for uid_, label in hw_recipients(d).items():
+                try:
+                    targets.append((int(uid_), label, False))
+                except ValueError:
+                    pass
+        if not targets:
+            raise RuntimeError("немає отримувачів (група не прив’язана й жоден учень не підключений)")
+        sent, failed = 0, []
+        for cid, label, is_group in targets:
+            try:
+                hw_send_page(d, page, cid)
+                sent += 1
+            except Exception as e:
+                logger.error(f"hw_send {key} → {label}: {e}")
+                failed.append(f"{label} ({str(e)[:60]})")
+            if not is_group:
+                time.sleep(0.05)
+        if sent == 0:
+            raise RuntimeError("; ".join(failed[:5]) or "нікому не надіслано")
+    except Exception as e:
+        logger.error(f"hw_send {key}: {e}")
+        if d.get("err_day") != today:
+            hw_update(key, err_day=today)
+            hw_alert(f"⚠️ {d['title']}: не вдалося надіслати сторінку {page}.\n"
+                     f"Перевірте групу/учнів і права бота.\nПомилка: {e}")
+        return "error"
+    hw_update(key, next=page + 1, last_sent=today, err_day="")
+    if failed:
+        hw_alert(f"⚠️ {d['title']}, сторінка {page}: доставлено {sent} з {len(targets)}.\n"
+                 f"Не доставлено ({len(failed)}): " + "; ".join(failed[:15]) +
+                 "\nЗазвичай це означає, що людина заблокувала бота.")
+    if page >= total:
+        hw_alert(f"📕 {d['title']}: надіслано останню сторінку книги ({page}). Далі розсилка вимкнеться.")
+    return "ok"
+
+
+def hw_tick(now: datetime = None) -> list:
+    """Один прохід планувальника. Повертає список (рівень, результат) для тестів."""
+    now = now or now_local()
+    results = []
+    if not ensure_db():
+        return results
+    today = now.strftime("%Y-%m-%d")
+    for d in hw_levels():
+        if not d.get("active") or d.get("total", 0) < 1 or not hw_cfg_ready(d):
+            continue
+        if now.weekday() not in d.get("days", []) or d.get("last_sent") == today:
+            continue
+        try:
+            hh, mm = [int(x) for x in str(d.get("time", "17:00")).split(":")]
+        except Exception:
+            hh, mm = 17, 0
+        delta = (now - now.replace(hour=hh, minute=mm, second=0, microsecond=0)).total_seconds()
+        if 0 <= delta <= HW_WINDOW_SEC:
+            results.append((d["key"], hw_send_next(d, now)))
+    return results
+
+
+def hw_scheduler_loop():
+    logger.info("🕒 Планувальник ДЗ запущено")
+    while True:
+        try:
+            hw_tick()
+        except Exception as e:
+            logger.error(f"hw_scheduler: {e}")
+        time.sleep(30)
+
+
+def hw_parse_schedule(text: str):
+    """'пн ср пт 17:00' → ([0,2,4], '17:00'). Повертає (days|None, time|None)."""
+    names = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "нд": 6}
+    days = []
+    for tok in re.findall(r"[А-Яа-яІіЇїЄє]{2}", (text or "").lower()):
+        if tok in names and names[tok] not in days:
+            days.append(names[tok])
+    m = re.search(r"\b([01]?\d|2[0-3])\s*[:.]\s*([0-5]\d)\b", text or "")
+    t = f"{int(m.group(1)):02d}:{m.group(2)}" if m else None
+    if not t:
+        m2 = re.search(r"\b([01]?\d|2[0-3])\s*(?:год|г)?\s*$", (text or "").strip().lower())
+        if m2:
+            t = f"{int(m2.group(1)):02d}:00"
+    return (sorted(days) or None), t
+
+
+def hw_parse_zip(data: bytes):
+    """ZIP зі сторінками → список (номер, байти). Номер береться з назви файлу."""
+    import zipfile
+    out = []
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            base = os.path.basename(info.filename)
+            if not re.search(r"\.(jpe?g|png|webp)$", base, re.I) or base.startswith("."):
+                continue
+            m = re.search(r"(\d+)", base)
+            if not m:
+                continue
+            if info.file_size > 9 * 1024 * 1024:
+                continue
+            b = z.read(info)
+            if not (b[:3] == b"\xff\xd8\xff" or b[:8] == b"\x89PNG\r\n\x1a\n" or b[8:12] == b"WEBP"):
+                continue
+            out.append((int(m.group(1)), b))
+    if len(out) > 3000:
+        raise ValueError("У архіві забагато сторінок (максимум 3000).")
+    return out
+
+
+def hw_store_pages(key: str, pages: list) -> int:
+    from bson import Binary
+    col = mdb["hw_pages"]
+    for n, b in pages:
+        col.replace_one({"level": key, "page": n},
+                        {"level": key, "page": n, "data": Binary(b)}, upsert=True)
+    return len(pages)
+
+
+def hw_menu_keyboard():
+    t = [t for _, t in HW_DEFAULT_LEVELS]
+    return kb_of((t[0], t[1]), (t[2], t[3]), ("📊 Статус усіх", "⬅️ Назад"))
+
+
+def hw_level_keyboard():
+    return kb_of((B_SEND, B_TEST), (B_SKIP, B_PREV), (B_SETP, B_UP), (B_TOGGLE, B_TIME),
+                 (B_MODE, B_PARENTS), (B_WHO, B_FMT), (B_BIND, B_CLEAR), (B_LEVELS,))
+
+
+def hw_show_level(uid, key, prefix=""):
+    d = hw_level(key)
+    if not d:
+        db_down(uid, hw_menu_keyboard())
+        return
+    set_state(uid, "hw_level", {"key": key})
+    send(uid, (prefix + "\n\n" if prefix else "") + hw_status_text(d), hw_level_keyboard())
+
+
+@bot.message_handler(commands=["hw_bind"])
+def hw_bind_cmd(message):
+    """Команда в групі: /hw_bind 4 — прив’язує групу до рівня «4 розряд». Лише тренер."""
+    try:
+        if not message.from_user or not is_trainer(message.from_user.id):
+            return
+        parts = (message.text or "").split()
+        key = parts[1].strip() if len(parts) > 1 else ""
+        keys = [k for k, _ in HW_DEFAULT_LEVELS]
+        if message.chat.type == "private":
+            bot.send_message(message.chat.id, "Цю команду пишіть у групі, куди бот має надсилати завдання. "
+                                              "Приклад: /hw_bind 4")
+            return
+        if key not in keys:
+            bot.send_message(message.chat.id, f"Вкажіть рівень: {', '.join('/hw_bind ' + k for k in keys)}")
+            return
+        if not ensure_db() or not hw_level(key):
+            bot.send_message(message.chat.id, "⚠️ База даних недоступна, спробуйте за хвилину.")
+            return
+        hw_update(key, chat_id=message.chat.id)
+        title = dict(HW_DEFAULT_LEVELS)[key]
+        bot.send_message(message.chat.id, f"✅ Групу прив’язано до рівня «{title}». Сюди надходитимуть домашні завдання.")
+        hw_alert(f"✅ Групу «{message.chat.title}» прив’язано до рівня «{title}».")
+    except Exception as e:
+        logger.exception(f"hw_bind: {e}")
+
+
+@state_handler("hw_menu")
+@trainer_only
+def hw_menu_handler(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    if text in ("⬅️ Назад", "⬅️ Головне меню"):
+        set_state(uid, "homework_menu")
+        send(uid, "📚 Домашні завдання:", homework_keyboard())
+        return
+    levels = hw_levels()
+    if not levels:
+        db_down(uid, hw_menu_keyboard())
+        return
+    if text == "📊 Статус усіх":
+        send(uid, "\n\n".join(hw_status_text(d) for d in levels), hw_menu_keyboard())
+        return
+    d = next((x for x in levels if x["title"] == text), None)
+    if d:
+        hw_show_level(uid, d["key"])
+    else:
+        send(uid, "Оберіть рівень 👇", hw_menu_keyboard())
+
+
+@state_handler("hw_level")
+@trainer_only
+def hw_level_handler(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    if text in (B_LEVELS, "⬅️ Головне меню"):
+        set_state(uid, "hw_menu")
+        send(uid, "📖 Оберіть рівень:", hw_menu_keyboard())
+        return
+    d = hw_level(key) if key else None
+    if not d:
+        send(uid, "⚠️ База даних недоступна або рівень не знайдено.", hw_menu_keyboard())
+        set_state(uid, "hw_menu")
+        return
+    if text == B_SEND:
+        if not hw_cfg_ready(d):
+            hw_show_level(uid, key, "❌ Немає отримувачів: прив’яжіть групу або дочекайтесь, поки учні підключаться.")
+        elif d.get("total", 0) < 1:
+            hw_show_level(uid, key, "❌ Спершу завантажте книгу.")
+        else:
+            res = hw_send_next(d)
+            d2 = hw_level(key)
+            hw_show_level(uid, key, {"ok": "✅ Сторінку надіслано.", "finished": "📕 Книгу закінчено.",
+                                     "error": "❌ Не вдалося надіслати (деталі вище)."}[res]
+                          if d2 else "")
+    elif text == B_TEST:
+        page = int(d.get("next", 1))
+        try:
+            if not hw_send_page(d, page, uid):
+                hw_show_level(uid, key, f"❌ Сторінки {page} немає в базі.")
+                return
+            hw_show_level(uid, key, f"🧪 Це сторінка {page}. У групу нічого не надіслано, лічильник не змінився.")
+        except Exception as e:
+            hw_show_level(uid, key, f"❌ Помилка: {e}")
+    elif text == B_SKIP:
+        hw_update(key, next=int(d.get("next", 1)) + 1)
+        hw_show_level(uid, key, "⏭ Сторінку пропущено.")
+    elif text == B_PREV:
+        hw_update(key, next=max(1, int(d.get("next", 1)) - 1))
+        hw_show_level(uid, key, "↩️ Повернулись на сторінку назад.")
+    elif text == B_SETP:
+        set_state(uid, "hw_setpage", {"key": key})
+        send(uid, f"Введіть номер сторінки, з якої продовжити (1–{d.get('total', 0)}):", kb_of(("⬅️ Скасувати",)))
+    elif text == B_UP:
+        set_state(uid, "hw_upload", {"key": key, "added": 0})
+        send(uid, "📤 Надішліть ZIP-архів зі сторінками книги (саме як документ, до 20 МБ).\n"
+                  "Номер сторінки береться з назви файлу: 001.jpg, 002.jpg…\n"
+                  "Якщо книга велика, надсилайте частинами по черзі, а потім натисніть «✅ Готово».\n"
+                  "Підготувати ZIP допоможе скрипт prepare_book.py.", kb_of((B_DONE,), ("⬅️ Скасувати",)))
+    elif text == B_TOGGLE:
+        if not d.get("active"):
+            if not hw_cfg_ready(d) or d.get("total", 0) < 1:
+                hw_show_level(uid, key, "❌ Щоб увімкнути, потрібні отримувачі (група або підключені учні) і книга.")
+                return
+            hw_update(key, active=True)
+            hw_show_level(uid, key, "🟢 Розсилку увімкнено.")
+        else:
+            hw_update(key, active=False)
+            hw_show_level(uid, key, "⏸ Розсилку призупинено.")
+    elif text == B_TIME:
+        set_state(uid, "hw_schedule", {"key": key})
+        send(uid, "Введіть дні й час за київським часом, наприклад:\n<b>пн ср пт 17:00</b>\n"
+                  "Можна лише дні або лише час.", kb_of(("⬅️ Скасувати",)), parse_mode="HTML")
+    elif text == B_MODE:
+        order = ["group", "personal", "both"]
+        nxt = order[(order.index(d.get("mode", "group")) + 1) % 3]
+        hw_update(key, mode=nxt)
+        hw_show_level(uid, key, f"📨 Тепер: {HW_MODES[nxt]}")
+    elif text == B_PARENTS:
+        hw_update(key, to_parents=not d.get("to_parents"))
+        hw_show_level(uid, key, "👨‍👩‍👦 Батькам теж: " + ("так (лише прив’язаним до дитини)" if not d.get("to_parents") else "ні") +
+                      ("\nУвага: діє лише в режимі «особисто» або «і в групу, і особисто»." if d.get("mode", "group") == "group" and not d.get("to_parents") else ""))
+    elif text == B_WHO:
+        ok, miss, unk = hw_roster(d)
+        me = ""
+        try:
+            me = "@" + bot.get_me().username
+        except Exception:
+            pass
+        msg = f"👤 {d['title']}\n✅ Підключено: {len(ok)}\n❌ Ще не підключені: {len(miss)}\n"
+        if miss:
+            msg += "\n" + "\n".join(f"• {n}" for n in miss[:60])
+            if len(miss) > 60:
+                msg += f"\n… і ще {len(miss) - 60}"
+            msg += (f"\n\nЩоб підключитись, учень відкриває {me}, натискає Start, обирає «Я учень» "
+                    f"і вводить свій номер телефону з таблиці.")
+        if unk:
+            msg += f"\n\n⚠️ У {unk} учнів розряд не розпізнано (потрібне число 1–4 у колонці «Розряд»)."
+        hw_show_level(uid, key, msg)
+    elif text == B_FMT:
+        hw_update(key, as_doc=not d.get("as_doc"))
+        hw_show_level(uid, key, "🖼 Формат змінено.")
+    elif text == B_BIND:
+        set_state(uid, "hw_bind_help", {"key": key})
+        me = ""
+        try:
+            me = "@" + bot.get_me().username
+        except Exception:
+            pass
+        send(uid, f"👥 Як прив’язати групу до рівня «{d['title']}»:\n\n"
+                  f"1) Додайте бота {me} до потрібної групи.\n"
+                  f"2) У групі напишіть команду:\n/hw_bind {key}\n\n"
+                  f"Бот підтвердить прив’язку. Команду приймає лише від тренера.\n"
+                  f"Якщо знаєте ID чату, його можна ввести вручну.",
+             kb_of((B_CHATID,), ("⬅️ Назад до рівня",)))
+    elif text == B_CLEAR:
+        set_state(uid, "hw_clear", {"key": key})
+        send(uid, f"Видалити всі {d.get('total', 0)} сторінок книги «{d['title']}» з бази?\nНапишіть слово ТАК для підтвердження.",
+             kb_of(("⬅️ Скасувати",)))
+    else:
+        send(uid, "Оберіть дію 👇", hw_level_keyboard())
+
+
+@state_handler("hw_bind_help")
+@trainer_only
+def hw_bind_help(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    if text == B_CHATID:
+        set_state(uid, "hw_chatid", {"key": key})
+        send(uid, "Введіть ID чату (число, для груп воно від’ємне, наприклад -1001234567890):", kb_of(("⬅️ Скасувати",)))
+    else:
+        hw_show_level(uid, key)
+
+
+@state_handler("hw_chatid")
+@trainer_only
+def hw_chatid(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    if re.fullmatch(r"-?\d{5,}", text):
+        hw_update(key, chat_id=int(text))
+        hw_show_level(uid, key, "✅ ID чату збережено.")
+    else:
+        hw_show_level(uid, key, "Скасовано." if text.startswith("⬅️") else "❌ Це не схоже на ID чату.")
+
+
+@state_handler("hw_setpage")
+@trainer_only
+def hw_setpage(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    d = hw_level(key)
+    if text.isdigit() and d and 1 <= int(text) <= max(d.get("total", 0), 1):
+        hw_update(key, next=int(text))
+        hw_show_level(uid, key, f"📍 Наступною буде сторінка {int(text)}.")
+    else:
+        hw_show_level(uid, key, "Скасовано." if text.startswith("⬅️") else "❌ Введіть число в межах книги.")
+
+
+@state_handler("hw_schedule")
+@trainer_only
+def hw_schedule(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    if text.startswith("⬅️"):
+        hw_show_level(uid, key, "Скасовано.")
+        return
+    days, t = hw_parse_schedule(text)
+    if not days and not t:
+        send(uid, "❌ Не розпізнав. Приклад: пн ср пт 17:00", kb_of(("⬅️ Скасувати",)))
+        return
+    upd = {}
+    if days:
+        upd["days"] = days
+    if t:
+        upd["time"] = t
+    hw_update(key, **upd)
+    hw_show_level(uid, key, "✅ Розклад збережено.")
+
+
+@state_handler("hw_clear")
+@trainer_only
+def hw_clear(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    if text.upper() == "ТАК":
+        try:
+            mdb["hw_pages"].delete_many({"level": key})
+            hw_update(key, total=0, next=1, active=False)
+            hw_show_level(uid, key, "🗑 Книгу видалено.")
+        except Exception as e:
+            _mark_db_failed(e, "hw_clear")
+            db_down(uid, hw_level_keyboard())
+    else:
+        hw_show_level(uid, key, "Скасовано.")
+
+
+@state_handler("hw_upload")
+@trainer_only
+def hw_upload_prompt(message):
+    uid, text = message.from_user.id, (message.text or "").strip()
+    key = get_tmp(uid).get("key")
+    if text == B_DONE or text.startswith("⬅️"):
+        hw_show_level(uid, key, "✅ Завантаження завершено." if text == B_DONE else "Скасовано.")
+        return
+    send(uid, "Надішліть ZIP як документ або натисніть «✅ Готово».", kb_of((B_DONE,), ("⬅️ Скасувати",)))
+
+
+def hw_receive_zip(message):
+    uid = message.from_user.id
+    key = get_tmp(uid).get("key")
+    doc = message.document
+    if not (doc.file_name or "").lower().endswith(".zip"):
+        send(uid, "❌ Потрібен ZIP-архів зі сторінками (JPG/PNG).")
+        return
+    if doc.file_size and doc.file_size > HW_MAX_ZIP:
+        send(uid, "❌ Файл більший за 20 МБ — Telegram не дозволяє боту його завантажити. "
+                  "Розділіть книгу на частини (prepare_book.py робить це сам).")
+        return
+    if not ensure_db():
+        db_down(uid)
+        return
+    try:
+        data = bot.download_file(bot.get_file(doc.file_id).file_path)
+        pages = hw_parse_zip(data)
+        if not pages:
+            send(uid, "❌ В архіві немає зображень з номером у назві (приклад: 001.jpg).")
+            return
+        n = hw_store_pages(key, pages)
+        total = hw_total_pages(key)
+        hw_update(key, total=total)
+        tmp = get_tmp(uid)
+        added = int(tmp.get("added", 0)) + n
+        set_state(uid, "hw_upload", {"key": key, "added": added})
+        send(uid, f"✅ Додано сторінок: {n} (у цій сесії {added}). Усього в книзі: {total}.\n"
+                  f"Надішліть наступну частину або натисніть «✅ Готово».", kb_of((B_DONE,), ("⬅️ Скасувати",)))
+    except Exception as e:
+        logger.exception(f"hw_receive_zip: {e}")
+        send(uid, f"❌ Не вдалося обробити архів: {e}")
+
+
+# ─────────────────────────────────────────────
 # ЗАГАЛЬНИЙ РОУТЕР (останній обробник)
 # ─────────────────────────────────────────────
 @bot.message_handler(func=lambda m: True)
 def router(message):
+    if message.chat.type != "private":
+        return
     uid = message.from_user.id
     try:
         state = get_state(uid)
@@ -1600,7 +2373,7 @@ def router(message):
 # ЗАПУСК
 # ─────────────────────────────────────────────
 def main():
-    logger.info("♟️ Запуск Chess Trainer Bot v5.7")
+    logger.info("♟️ Запуск Chess Trainer Bot v5.8")
 
     # 1. Health-сервер першим — Render чекає відкритий порт
     try:
@@ -1613,6 +2386,7 @@ def main():
     init_mongo()
     threading.Thread(target=db_watchdog_loop, daemon=True).start()
     threading.Thread(target=self_ping_loop, daemon=True).start()
+    threading.Thread(target=hw_scheduler_loop, daemon=True).start()
 
     # 3. Токен
     if not BOT_TOKEN:
