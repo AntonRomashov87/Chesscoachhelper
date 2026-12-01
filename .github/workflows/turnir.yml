@@ -1,8 +1,13 @@
 name: Lichess arenas
 on:
   schedule:
-    - cron: "17 5 * * 3,6"
+    - cron: "17 5 * * 3,6"   # середа і субота, зранку за Києвом
   workflow_dispatch:
+    inputs:
+      create:
+        description: "Створити справжній турнір (без галочки лише перевірка)"
+        type: boolean
+        default: false
 jobs:
   create:
     runs-on: ubuntu-latest
@@ -11,6 +16,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python turnir.py
+      - run: python turnir.py ${{ github.event_name == 'workflow_dispatch' && !inputs.create && '--check' || '' }}
         env:
           LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
+          LICHESS_TEAM_ID: ${{ secrets.LICHESS_TEAM_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
